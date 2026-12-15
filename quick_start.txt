@@ -1,42 +1,23 @@
-HwsClassic 1.3.2 Linux 编译与试用
+HwsClassic Linux 采集卡驱动快速入门
 
-将 ZIP 和同名 .zip.sha256 复制到 Ubuntu 本地可写目录。以下命令在终端按步骤运行，某步失败请先检查输出。
+1. 连接采集卡，关闭正在使用采集卡的应用。
+   在包含 setup.sh 的目录打开终端。
 
-1. 准备工具并解压
-sudo apt update
-sudo apt install unzip build-essential linux-headers-$(uname -r) kmod pciutils v4l-utils alsa-utils
-# 请按实际包名替换下方日期及可选的时间后缀
-sha256sum -c HwsClassic-1.3.2-20261215.zip.sha256
-unzip HwsClassic-1.3.2-20261215.zip
-cd HwsClassic-1.3.2-20261215
-sha256sum -c SHA256SUMS
+2. 安装驱动
+   sudo bash setup.sh
 
-2. 检查环境、只编译
-bash test.sh list
-# src/hws_config.h 里 VideoLive=0 跟随输入，改成 1 则按 APP 协商帧率送帧
-bash build.sh
-modinfo -F videolive "build/$(uname -r)/HwsClassic.ko"
+   选择 1 安装驱动。Ubuntu 推荐 DKMS，麒麟系统可选麒麟兼容安装。
+   联网安装时可按提示输入 y 补齐依赖。安装完成后按 0 退出。
 
-3. 临时加载与测试（仅在 Linux 能识别采集卡时进行）
-sudo bash load.sh
-bash test.sh list
-bash test.sh video
-bash test.sh multiapp
-bash test.sh all
-bash test.sh audio
-# 仅限支持 Line In 的板卡，多卡按 list 结果指定 hw:N,0
-bash test.sh linein
+3. 查看视频和音频设备
+   bash test.sh list
 
-audio 仅用于有 HwsClassic 录音节点的板卡，默认在当前目录录制 10 秒。
-热拔插后重新选择新的视频和音频节点。只查引用、句柄及映射，不卸载
-sudo sh src/rmmod.sh --diagnose
+4. 打开 OBS，添加“视频采集设备（V4L2）”，选择对应通道和 YUYV 格式。
+   需要录音时，添加“音频输入采集”，选择同一张卡的录音设备。
+   多卡可按 PCI 地址配对。重新插入设备后，请重新确认设备编号。
 
-退出所有采集程序后临时卸载
-sudo bash src/rmmod.sh
+5. 修复或卸载
+   先关闭采集程序，再运行 sudo bash setup.sh。
+   选择 3 修复或重新安装，选择 2 卸载。
 
-4. 需要正式安装时运行
-sudo bash setup.sh
-
-菜单 1 安装，2 卸载，3 修复，4 收集日志。安装将从源码再次构建。
-Ubuntu 可选 DKMS（需安装 dkms）或普通安装，麒麟兼容安装需 systemd。
-更多参数、旧驱动冲突、签名与实机测试见 README.md 和 doc/TEST_PLAN.md。
+预览、录音和常见问题请参阅 README.md。

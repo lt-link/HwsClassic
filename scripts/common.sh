@@ -68,9 +68,9 @@ verify_module() {
 }
 save_tools() {
  [[ $TOP == "$STATE" ]] && return 0
- mkdir -p "$STATE"/{scripts,src,doc,play,tests} || return 1
+ mkdir -p "$STATE"/{scripts,src,play,tests} || return 1
  local file
- for file in "$TOP"/{scripts,play,tests}/*.sh "$TOP"/doc/*.md; do
+ for file in "$TOP"/{scripts,play,tests}/*.sh; do
   install -m 0644 -- "$file" "$STATE/${file#"$TOP/"}" || return 1
  done
  copy_source "$STATE/src" || return 1
