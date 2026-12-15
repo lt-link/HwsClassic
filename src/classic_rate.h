@@ -5,6 +5,7 @@
 #include <linux/math64.h>
 
 #include <linux/sched.h>
+#include "classic_format.h"
 
 static void classic_log_caps(struct file *file, struct v4l2_capability *cap)
 {
@@ -17,6 +18,7 @@ static void classic_log_caps(struct file *file, struct v4l2_capability *cap)
 static void hws_collect_frame_buffers(struct hws_video *videodev,
                                       struct list_head *frame_buffers)
 {
+    struct classic_cache *c = &videodev->cache;
     struct hws_vfh_ctx *ctx;
     unsigned long flags;
 
@@ -30,17 +32,19 @@ static void hws_collect_frame_buffers(struct hws_video *videodev,
         struct hwsvideo_buffer *buf;
         unsigned long qflags;
 
-        if (!ctx->streaming)
+        if (!ctx->streaming || !ctx->cadence.attached)
             continue;
         spin_lock_irqsave(&ctx->qlock, qflags);
         if (!list_empty(&ctx->buf_queue)) {
             /* Reserve one buffer per consumer; requeues wait for the next frame. */
             buf = list_first_entry(&ctx->buf_queue, struct hwsvideo_buffer, queue);
-            list_move_tail(&buf->queue, frame_buffers);
+            list_move_tail(&buf->queue, c->stage.mem ? &c->pending : frame_buffers);
         }
         spin_unlock_irqrestore(&ctx->qlock, qflags);
     }
     spin_unlock_irqrestore(&videodev->consumers_lock, flags);
+    if (!list_empty(&c->pending))
+        list_add_tail(&c->stage.queue, frame_buffers);
 }
 
 /* Use the mode list already advertised by this backend. */
@@ -119,47 +123,75 @@ static int classic_s_parm(struct file *file, void *fh, struct v4l2_streamparm *p
 	return classic_g_parm(file, fh, p);
 }
 
-/* DMA work runs in process context. No timer or client can observe a
- * partially converted frame. Neither mutex is taken under a device spinlock. */
+/* writer holds the reserved buffers until completion. STREAMOFF waits in
+ * classic_detach. Do not run the software converter under a device spinlock. */
+static void classic_publish(struct hws_video *v)
+{
+	struct classic_cache *c = &v->cache;
+	struct hwsvideo_buffer *buf, *tmp;
+	u32 w = v->current_out_width, h = v->curren_out_height;
+
+	if (VideoLive) {
+		if (!c->updated)
+			return;
+		if (c->converted)
+			classic_convert(c->converted, c->stage.mem, w, h, v->pixfmt);
+		mutex_lock(&c->reader);
+		if (c->converted)
+			swap(c->latest, c->converted);
+		else
+			swap(c->latest, c->stage.mem);
+		mutex_unlock(&c->reader);
+	}
+	list_for_each_entry_safe(buf, tmp, &c->pending, queue) {
+		struct vb2_buffer *vb = &buf->vb.vb2_buf;
+		bool ok = c->updated && !READ_ONCE(c->dead) && buf->mem &&
+			  vb2_plane_size(vb, 0) >= c->bytes;
+
+		list_del_init(&buf->queue);
+		if (ok) {
+			classic_convert(buf->mem, c->stage.mem, w, h, v->pixfmt);
+			vb->timestamp = c->stage.vb.vb2_buf.timestamp;
+			buf->vb.sequence = c->stage.vb.sequence;
+			buf->vb.field = V4L2_FIELD_NONE;
+		}
+		vb2_set_plane_payload(vb, 0, ok ? c->bytes : 0);
+		vb2_buffer_done(vb, ok ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
+	}
+	c->updated = false;
+}
+
 static void video_data_process(struct work_struct *work);
 static void classic_source_work(struct work_struct *work)
 {
 	struct hws_video *v = container_of(work, struct hws_video, videowork);
 	struct classic_cache *c = &v->cache;
 
-	if (!VideoLive) {
-		video_data_process(work);
-		return;
-	}
 	mutex_lock(&c->writer);
 	if (c->users && !READ_ONCE(c->dead)) {
 		c->updated = false;
 		video_data_process(work);
-		if (c->updated) {
-			mutex_lock(&c->reader);
-			swap(c->latest, c->stage.mem);
-			mutex_unlock(&c->reader);
-		}
+		classic_publish(v);
 	}
 	mutex_unlock(&c->writer);
 }
 
-/* Only a real application buffer may be passed to VB2. */
+/* The private stage has no VB2 queue and always holds packed YUYV. */
 static inline size_t classic_capacity(struct hws_video *v, struct hwsvideo_buffer *b)
 {
-	return VideoLive ? v->cache.bytes : vb2_plane_size(&b->vb.vb2_buf, 0);
+	return b == &v->cache.stage ? v->cache.raw_bytes : vb2_plane_size(&b->vb.vb2_buf, 0);
 }
 
 static inline void classic_payload(struct hwsvideo_buffer *b, size_t bytes)
 {
-	if (!VideoLive)
+	if (b->vb.vb2_buf.vb2_queue)
 		vb2_set_plane_payload(&b->vb.vb2_buf, 0, bytes);
 }
 
 static inline void classic_complete(struct hws_video *v, struct hwsvideo_buffer *b,
 				    enum vb2_buffer_state state)
 {
-	if (VideoLive)
+	if (b == &v->cache.stage)
 		v->cache.updated = state == VB2_BUF_STATE_DONE;
 	else
 		vb2_buffer_done(&b->vb.vb2_buf, state);
@@ -214,6 +246,16 @@ static enum hrtimer_restart classic_tick(struct hrtimer *timer)
 	return HRTIMER_RESTART;
 }
 
+static void classic_free_frames(struct classic_cache *c)
+{
+	vfree(c->converted);
+	vfree(c->latest);
+	vfree(c->stage.mem);
+	c->converted = c->latest = NULL;
+	c->stage.mem = NULL;
+	c->bytes = c->raw_bytes = 0;
+}
+
 /* Called before taking the hardware or SD delivery lock. */
 static int classic_attach(struct hws_vfh_ctx *ctx)
 {
@@ -223,35 +265,52 @@ static int classic_attach(struct hws_vfh_ctx *ctx)
 	u32 w = v->current_out_width, h = v->curren_out_height;
 	size_t bytes;
 	int ret = 0;
+	bool convert = v->pixfmt != V4L2_PIX_FMT_YUYV;
 
-	if (!VideoLive)
-		return 0;
-	cl->fps = classic_choose_fps(v, 1, cl->fps);
-	if (!cl->fps || !w || !h || w > 4096 || h > 4096 || (w & 1))
+	bytes = classic_output_bytes(v);
+	if (!bytes)
 		return -EINVAL;
-	bytes = (size_t)w * h * 2;
+	if (VideoLive) {
+		cl->fps = classic_choose_fps(v, 1, cl->fps);
+		if (!cl->fps)
+			return -EINVAL;
+	}
 	mutex_lock(&c->writer);
 	if (READ_ONCE(c->dead)) {
 		ret = -ENODEV;
 		goto out;
 	}
 	if (!c->users) {
-		c->latest = vmalloc(bytes);
-		c->stage.mem = vzalloc(bytes);
-		if (!c->latest || !c->stage.mem) {
-			vfree(c->latest);
-			vfree(c->stage.mem);
-			c->latest = c->stage.mem = NULL;
-			ret = -ENOMEM;
-			goto out;
-		}
+		INIT_LIST_HEAD(&c->pending);
 		c->bytes = bytes;
-		classic_novideo(c->latest, w, h);
+		c->raw_bytes = (size_t)w * h * 2;
+		if (VideoLive || convert) {
+			c->stage.mem = vzalloc(c->raw_bytes);
+			if (!c->stage.mem)
+				goto nomem;
+		}
+		if (VideoLive) {
+			c->latest = vmalloc(bytes);
+			if (!c->latest)
+				goto nomem;
+			if (convert) {
+				c->converted = vmalloc(bytes);
+				if (!c->converted)
+					goto nomem;
+				classic_novideo(c->stage.mem, w, h);
+				classic_convert(c->latest, c->stage.mem, w, h, v->pixfmt);
+			} else {
+				classic_novideo(c->latest, w, h);
+			}
+		}
 	} else if (bytes != c->bytes) {
 		ret = -EBUSY;
 		goto out;
 	}
 	c->users++;
+	cl->attached = true;
+	if (!VideoLive)
+		goto out;
 	cl->sequence = 0;
 	cl->period = ns_to_ktime(DIV_ROUND_CLOSEST(NSEC_PER_SEC, cl->fps));
 	INIT_WORK(&cl->work, classic_deliver);
@@ -261,7 +320,10 @@ static int classic_attach(struct hws_vfh_ctx *ctx)
 	hrtimer_init(&cl->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	cl->timer.function = classic_tick;
 #endif
-	cl->attached = true;
+	goto out;
+nomem:
+	classic_free_frames(c);
+	ret = -ENOMEM;
 out:
 	mutex_unlock(&c->writer);
 	return ret;
@@ -277,18 +339,16 @@ static void classic_detach(struct hws_vfh_ctx *ctx)
 {
 	struct classic_cache *c = &ctx->video->cache;
 
-	if (!VideoLive || !ctx->cadence.attached)
+	if (!ctx->cadence.attached)
 		return;
-	hrtimer_cancel(&ctx->cadence.timer);
-	cancel_work_sync(&ctx->cadence.work);
-	ctx->cadence.attached = false;
-	mutex_lock(&c->writer);
-	if (!--c->users) {
-		vfree(c->latest);
-		vfree(c->stage.mem);
-		c->latest = c->stage.mem = NULL;
-		c->bytes = 0;
+	if (VideoLive) {
+		hrtimer_cancel(&ctx->cadence.timer);
+		cancel_work_sync(&ctx->cadence.work);
 	}
+	mutex_lock(&c->writer);
+	ctx->cadence.attached = false;
+	if (!--c->users)
+		classic_free_frames(c);
 	mutex_unlock(&c->writer);
 }
 

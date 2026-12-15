@@ -21,6 +21,9 @@ struct classic_cache {
 	struct mutex reader;
 	unsigned int users;
 	size_t bytes;
+	size_t raw_bytes;
+	struct list_head pending;
+	void *converted;
 	void *latest;
 	struct hwsvideo_buffer stage;
 	bool updated;

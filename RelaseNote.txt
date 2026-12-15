@@ -1,6 +1,6 @@
-HwsClassic Linux 采集卡驱动 1.3.2
+HwsClassic Linux 采集卡驱动 1.4.0
 
-本版本支持通过 V4L2 采集 YUYV 视频，通过 ALSA 录制音频。
+V4L2 视频采集新增 NV12、RGB24、BGR24 和 BGRX 32 位，默认格式为 YUYV。音频通过 ALSA 录制。
 可用通道、分辨率和音频输入取决于采集卡型号。
 
 使用说明

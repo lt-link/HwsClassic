@@ -4,8 +4,10 @@
 
 #include <linux/pci.h>
 
-#define HWS_CLASSIC_VERSION "1.3.2"
+#define HWS_CLASSIC_VERSION "1.4.0"
 
+u32 classic_stride(u32 fmt, u32 w);
+void classic_convert(u8 *dst, const u8 *src, u32 w, u32 h, u32 fmt);
 void classic_novideo(u8 *dst, u32 w, u32 h);
 
 struct classic_card;

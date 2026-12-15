@@ -243,6 +243,9 @@ static void video_data_process(struct work_struct *work)
 			classic_payload(buf, bytes);
 			classic_complete(v, buf, VB2_BUF_STATE_DONE);
 		}
+		/* This worker may drain more than one captured slot. */
+		if (!VideoLive)
+			classic_publish(v);
 		if (!v->signal)
 			break;
 		spin_lock_irqsave(lock, flags);

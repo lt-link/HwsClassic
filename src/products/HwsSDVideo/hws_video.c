@@ -32,30 +32,6 @@ static const struct sd_mode *sd_find_mode(u32 width, u32 height)
 #define CLASSIC_SD_RATES 1
 #include "../../classic_rate.h"
 
-static bool hws_frame_bytes(int w, int h, size_t *size)
-{
-	if (!sd_find_mode(w, h))
-		return false;
-	*size = w * h * 2;
-	return true;
-}
-
-static bool hws_channel_buffers_busy(struct hws_video *video)
-{
-    struct hws_vfh_ctx *ctx;
-    unsigned long flags;
-    bool busy = false;
-    spin_lock_irqsave(&video->consumers_lock, flags);
-    list_for_each_entry(ctx, &video->consumers, node) {
-        if (vb2_is_busy(&ctx->vbq)) {
-            busy = true;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&video->consumers_lock, flags);
-    return busy;
-}
-
 static inline struct hws_vfh_ctx *hws_ctx_from_file(struct file *file)
 {
     return container_of(file->private_data, struct hws_vfh_ctx, fh);
@@ -109,57 +85,6 @@ static int hws_open(struct file *file)
     return 0;
 }
 
-
-static int hws_queue_setup_multi(struct vb2_queue *q,
-               unsigned int *num_buffers, unsigned int *num_planes,
-               unsigned int sizes[], struct device *alloc_devs[])
-{
-    struct hws_vfh_ctx *ctx = q->drv_priv;
-    struct hws_video *videodev = ctx->video;
-    struct hws_pcie_dev *pdx = videodev->dev;
-    unsigned long flags;
-    size_t size;
-    bool valid;
-    spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
-    valid = hws_frame_bytes(videodev->current_out_width,
-                            videodev->curren_out_height, &size);
-    spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
-    if (!valid)
-        return -EINVAL;
-    if (*num_planes) {
-        if (*num_planes != 1 || sizes[0] < size)
-            return -EINVAL;
-        return 0;
-    }
-    *num_planes = 1;
-    sizes[0] = size;
-    pr_info_ratelimited("HwsClassic ch%d: queue buffers=%u bytes=%zu\n",
-                        videodev->index, *num_buffers, size);
-    return 0;
-}
-
-static int hws_buffer_prepare_multi(struct vb2_buffer *vb)
-{
-    struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
-    struct hwsvideo_buffer *buf = container_of(vbuf, struct hwsvideo_buffer, vb);
-    struct hws_vfh_ctx *ctx = vb->vb2_queue->drv_priv;
-    struct hws_video *videodev = ctx->video;
-    struct hws_pcie_dev *pdx = videodev->dev;
-    unsigned long flags;
-    size_t size;
-    bool valid;
-    spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
-    valid = hws_frame_bytes(videodev->current_out_width,
-                            videodev->curren_out_height, &size);
-    spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
-    if (!valid)
-        return -EINVAL;
-    if (vb2_plane_size(vb, 0) < size)
-        return -EINVAL;
-    vb2_set_plane_payload(vb, 0, size);
-    buf->mem = vb2_plane_vaddr(vb, 0);
-    return buf->mem ? 0 : -EFAULT;
-}
 
 static void hws_buffer_queue_multi(struct vb2_buffer *vb)
 {
@@ -292,83 +217,6 @@ static int sd_s_input(struct file *file, void *fh, unsigned int input)
 	return input ? -EINVAL : 0;
 }
 
-static int sd_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *fmt)
-{
-	if (fmt->index)
-		return -EINVAL;
-	fmt->pixelformat = V4L2_PIX_FMT_YUYV;
-	strscpy(fmt->description, "YUYV 4:2:2", sizeof(fmt->description));
-	return 0;
-}
-
-static int sd_sizes(struct file *file, void *fh, struct v4l2_frmsizeenum *f)
-{
-	if (f->pixel_format != V4L2_PIX_FMT_YUYV || f->index >= ARRAY_SIZE(sd_modes))
-		return -EINVAL;
-	f->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-	f->discrete.width = sd_modes[f->index].width;
-	f->discrete.height = sd_modes[f->index].height;
-	return 0;
-}
-
-static int sd_intervals(struct file *file, void *fh, struct v4l2_frmivalenum *f)
-{
-	const struct sd_mode *m = sd_find_mode(f->width, f->height);
-
-	if (f->pixel_format != V4L2_PIX_FMT_YUYV || !m ||
-	    f->index >= ARRAY_SIZE(m->fps) || !m->fps[f->index])
-		return -EINVAL;
-	f->type = V4L2_FRMIVAL_TYPE_DISCRETE;
-	f->discrete.numerator = 1;
-	f->discrete.denominator = m->fps[f->index];
-	return 0;
-}
-
-static int sd_try_fmt(struct file *file, void *fh, struct v4l2_format *fmt)
-{
-	struct v4l2_pix_format *p = &fmt->fmt.pix;
-	const struct sd_mode *m = sd_find_mode(p->width, p->height);
-
-	if (!m)
-		m = &sd_modes[0];
-	memset(p, 0, sizeof(*p));
-	p->width = m->width;
-	p->height = m->height;
-	p->field = V4L2_FIELD_NONE;
-	p->pixelformat = V4L2_PIX_FMT_YUYV;
-	p->bytesperline = p->width * 2;
-	p->sizeimage = p->height * p->bytesperline;
-	p->colorspace = V4L2_COLORSPACE_SMPTE170M;
-	return 0;
-}
-
-static int sd_g_fmt(struct file *file, void *fh, struct v4l2_format *fmt)
-{
-	struct hws_video *v = video_drvdata(file);
-
-	fmt->fmt.pix.width = v->current_out_width;
-	fmt->fmt.pix.height = v->curren_out_height;
-	return sd_try_fmt(file, fh, fmt);
-}
-
-static int classic_native_s_fmt(struct file *file, void *fh, struct v4l2_format *fmt)
-{
-	struct hws_video *v = video_drvdata(file);
-	struct v4l2_pix_format *p = &fmt->fmt.pix;
-
-	sd_try_fmt(file, fh, fmt);
-	if (v->current_out_width == p->width && v->curren_out_height == p->height)
-		return 0;
-	if (hws_channel_buffers_busy(v))
-		return -EBUSY;
-	mutex_lock(&v->delivery);
-	v->current_out_width = p->width;
-	v->curren_out_height = p->height;
-	v->current_out_framerate = sd_find_mode(p->width, p->height)->fps[0];
-	mutex_unlock(&v->delivery);
-	return 0;
-}
-
 #include "../../classic_queue.h"
 
 static const struct v4l2_file_operations hws_fops = {
@@ -385,11 +233,11 @@ static const struct v4l2_ioctl_ops hws_ioctl_fops = {
 	.vidioc_enum_input = sd_enum_input,
 	.vidioc_g_input = sd_g_input,
 	.vidioc_s_input = sd_s_input,
-	.vidioc_enum_fmt_vid_cap = sd_enum_fmt,
-	.vidioc_enum_framesizes = sd_sizes,
-	.vidioc_enum_frameintervals = sd_intervals,
-	.vidioc_try_fmt_vid_cap = sd_try_fmt,
-	.vidioc_g_fmt_vid_cap = sd_g_fmt,
+	.vidioc_enum_fmt_vid_cap = classic_enum_fmt,
+	.vidioc_enum_framesizes = classic_sizes,
+	.vidioc_enum_frameintervals = classic_intervals,
+	.vidioc_try_fmt_vid_cap = classic_try_fmt,
+	.vidioc_g_fmt_vid_cap = classic_get_fmt,
 	.vidioc_s_fmt_vid_cap = classic_s_fmt,
 	.vidioc_g_parm = classic_g_parm,
 	.vidioc_s_parm = classic_s_parm,

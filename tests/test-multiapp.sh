@@ -2,10 +2,12 @@
 source "$(dirname -- "${BASH_SOURCE[0]}")/../scripts/common.sh"
 source "$TOP/scripts/devices.sh"
 select_video "${1:-}"
-[[ $# -le 3 && ${2:-YUYV} == YUYV && ${3:-YUYV} == YUYV ]] || die 'Use the same YUYV format on both clients'
+FMT=${2:-YUYV}
+[[ $# -le 3 && $FMT =~ ^(YUYV|NV12|RGB3|BGR3|XR24)$ && ${3:-$FMT} == "$FMT" ]] ||
+ die 'Use the same format on both clients (YUYV, NV12, RGB3, BGR3 or XR24)'
 DIR=$(mktemp -d /tmp/HwsClassic-multiapp.XXXXXX)
 log "Two clients on $DEV. Logs: $DIR"
-args=("$DEV" YUYV "$WIDTH" "$HEIGHT")
+args=("$DEV" "$FMT" "$WIDTH" "$HEIGHT")
 case $PCI_ID in
  0x8508) slow=25;;
  0x5502|0x5504) slow=25;;

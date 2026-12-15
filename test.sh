@@ -9,6 +9,7 @@ case $action in
  video|audio|multiapp|camera|all) exec bash "$TOP/tests/test-$action.sh" "$@";;
  play|play2) exec bash "$TOP/play/$action.sh" "$@";;
  log) exec bash "$TOP/scripts/collect-log.sh" "$@";;
- -h|--help) echo 'bash test.sh list | camera | video [NODE YUYV WIDTH HEIGHT FPS COUNT] | linein [hw:N,0 OUTPUT.wav] | audio [hw:N,0 OUTPUT.wav] | multiapp [NODE] | all | play | play2 | log';;
+ -h|--help) echo 'bash test.sh list | camera | video [NODE FORMAT WIDTH HEIGHT FPS COUNT] | linein [hw:N,0 OUTPUT.wav] | audio [hw:N,0 OUTPUT.wav] | multiapp [NODE FORMAT] | all | play | play2 | log'
+ echo 'FORMAT: YUYV (default), NV12, RGB3, BGR3, XR24';;
  *) echo 'Unknown test. Run bash test.sh --help' >&2; exit 2;;
 esac

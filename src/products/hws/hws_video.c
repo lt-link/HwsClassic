@@ -47,23 +47,8 @@ static bool hws_frame_bytes(int w, int h, size_t *bytes)
     return *bytes <= HWS_FRAME_CAPACITY;
 }
 
-/* Caller holds ioctl_lock; release uses the same lock. No sleeping under spinlock. */
-static bool hws_channel_buffers_busy(struct hws_video *video)
-{
-    struct hws_vfh_ctx *ctx;
-    unsigned long flags;
-    bool busy = false;
 
-    spin_lock_irqsave(&video->consumers_lock, flags);
-    list_for_each_entry(ctx, &video->consumers, node) {
-        if (vb2_is_busy(&ctx->vbq)) {
-            busy = true;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&video->consumers_lock, flags);
-    return busy;
-}
+
 
 //------------------------
 
@@ -112,99 +97,6 @@ static const v4l2_model_timing_t support_videofmt[]= {
     [V4L2_MODEL_VIDEOFORMAT_4096X2160P60]	= V4L2_MODEL_TIMING(4096,2160,60,0),
     #endif
 };
-static const framegrabber_pixfmt_t support_pixfmts[] = {
-
-	[FRAMEGRABBER_PIXFMT_YUYV]={ //YUYV index=0
-		.name     = "4:2:2, packed, YUYV",
-		.fourcc   = V4L2_PIX_FMT_YUYV,
-		.depth    = 16,
-		.is_yuv   = true,
-		.pixfmt_out = YUYV,
-	},
-	#if 0
-	[FRAMEGRABBER_PIXFMT_UYVY]={ //UYVY
-		.name     = "4:2:2, packed, UYVY",
-		.fourcc   = V4L2_PIX_FMT_UYVY,
-		.depth    = 16,
-		.is_yuv   = true,
-		.pixfmt_out = UYVY,
-	},
-	[FRAMEGRABBER_PIXFMT_YVYU]={ //YVYU
-		.name     = "4:2:2, packed, YVYU",
-		.fourcc   = V4L2_PIX_FMT_YVYU,
-		.depth    = 16,
-		.is_yuv   = true,
-		.pixfmt_out = YVYU,
-	},
-
-	[FRAMEGRABBER_PIXFMT_VYUY]={ //VYUY
-		.name     = "4:2:2, packed, VYUY",
-		.fourcc   = V4L2_PIX_FMT_VYUY,
-		.depth    = 16,
-		.is_yuv   = true,
-		.pixfmt_out = VYUY,
-	},
-
-	[FRAMEGRABBER_PIXFMT_RGB565]={ //RGBP
-		.name     = "RGB565 (LE)",
-		.fourcc   = V4L2_PIX_FMT_RGB565, /* gggbbbbb rrrrrggg */
-		.depth    = 16,
-		.is_yuv   = false,
-		.pixfmt_out = RGBP,
-	},
-	[FRAMEGRABBER_PIXFMT_RGB565X]={ //RGBR
-		.name     = "RGB565 (BE)",
-		.fourcc   = V4L2_PIX_FMT_RGB565X, /* rrrrrggg gggbbbbb */
-		.depth    = 16,
-		.is_yuv   = false,
-		.pixfmt_out = RGBR,
-	},
-	[FRAMEGRABBER_PIXFMT_RGB555]={ //RGBO
-		.name     = "RGB555 (LE)",
-		.fourcc   = V4L2_PIX_FMT_RGB555, /* gggbbbbb arrrrrgg */
-		.depth    = 16,
-		.is_yuv   = false,
-		.pixfmt_out = RGBO,
-	},
-	[FRAMEGRABBER_PIXFMT_RGB555X]={ //RGBQ
-		.name     = "RGB555 (BE)",
-		.fourcc   = V4L2_PIX_FMT_RGB555X, /* arrrrrgg gggbbbbb */
-		.depth    = 16,
-		.is_yuv   = false,
-		.pixfmt_out = RGBQ,
-	},
-	[FRAMEGRABBER_PIXFMT_RGB24]={ //RGB3 index=8
-		.name     = "RGB24 (LE)",
-		.fourcc   = V4L2_PIX_FMT_RGB24, /* rgb */
-		.depth    = 24,
-		.is_yuv   = false,
-		.pixfmt_out = RGB3,
-	},
-
-	[FRAMEGRABBER_PIXFMT_BGR24]={ //BGR3
-		.name     = "RGB24 (BE)",
-		.fourcc   = V4L2_PIX_FMT_BGR24, /* bgr */
-		.depth    = 24,
-		.is_yuv   = false,
-		.pixfmt_out = BGR3,
-	},
-	[FRAMEGRABBER_PIXFMT_RGB32]={ //RGB4
-		.name     = "RGB32 (LE)",
-		.fourcc   = V4L2_PIX_FMT_RGB32, /* argb */
-		.depth    = 32,
-		.is_yuv   = false,
-		.pixfmt_out = RGB4,
-	},
-	[FRAMEGRABBER_PIXFMT_BGR32]={ //BGR4
-		.name     = "RGB32 (BE)",
-		.fourcc   = V4L2_PIX_FMT_BGR32, /* bgra */
-		.depth    = 32,
-		.is_yuv   = false,
-		.pixfmt_out = BGR4,
-	},
-	#endif
-};
-
 static const int framegrabber_support_refreshrate[]= {
     [REFRESHRATE_15]=15,
     [REFRESHRATE_24]=24,
@@ -217,68 +109,10 @@ static const int framegrabber_support_refreshrate[]= {
     [REFRESHRATE_144]=144,
     [REFRESHRATE_240]=240,
 };
-#define NUM_FRAMERATE_CONTROLS (ARRAY_SIZE(framegrabber_support_refreshrate))
+
 
 //-------------------------------------------
 #include "../../classic_rate.h"
-
-static int  v4l2_model_get_support_framerate(int index)
-{
-	if(index <0 ||index >=NUM_FRAMERATE_CONTROLS)
-		return -1;
-
-	return (framegrabber_support_refreshrate[index]);
-}
-
-static int v4l2_get_suport_VideoFormatIndex(struct v4l2_format *fmt)
-{
-	struct v4l2_pix_format *pix = &fmt->fmt.pix;
-	int index;
-	int videoIndex=-1;
-	for(index=0; index<V4L2_MODEL_VIDEOFORMAT_NUM;index++)
-	{
-		if((pix->width==support_videofmt[index].frame_size.width)&&(pix->height==support_videofmt[index].frame_size.height))
-		{
-			videoIndex = index;
-			break;
-		}
-	}
-	return videoIndex;
-}
-static v4l2_model_timing_t *v4l2_model_get_support_videoformat(int index)
-{
-	if(index <0 ||index >=V4L2_MODEL_VIDEOFORMAT_NUM)
-			return NULL;
-
-	return (v4l2_model_timing_t *)&support_videofmt[index];
-}
-
-
-static framegrabber_pixfmt_t *v4l2_model_get_support_pixformat(int index)
-{
-	if(index <0 ||index >=ARRAY_SIZE(support_pixfmts))
-			return NULL;
-
-	return (framegrabber_pixfmt_t *)&support_pixfmts[index];
-}
-static const framegrabber_pixfmt_t *framegrabber_g_support_pixelfmt_by_fourcc(u32 fourcc)
-{
-	int i;
-	int pixfmt_index=-1;
-	for(i=0;i<FRAMEGRABBER_PIXFMT_MAX;i++)
-	{
-		if(support_pixfmts[i].fourcc==fourcc)
-		{
-
-			pixfmt_index=i;
-			break;
-		}
-	}
-	if(pixfmt_index==-1)
-			return NULL;
-
-	return &support_pixfmts[pixfmt_index];
-}
 
 static int hws_vidioc_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
 {
@@ -296,202 +130,6 @@ static int hws_vidioc_querycap(struct file *file, void *priv, struct v4l2_capabi
 	//printk( "%s(IN END  )\n", __func__);
 	return 0;
 }
-static int hws_vidioc_enum_fmt_vid_cap(struct file *file, void *priv_fh,struct v4l2_fmtdesc *f)
-{
-	struct hws_video *videodev = video_drvdata(file);
-	int index = f->index;
-	//printk( "%s(%d)\n", __func__,videodev->index);
-	//printk( "%s(f->index = %d)\n", __func__,f->index);
-
-	if(f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
-	{
-		printk("%s.\n",__func__);
-		return -EINVAL;
-	}
-	if(videodev)
-	{
-		const framegrabber_pixfmt_t *pixfmt;
-		if(f->index <0)
-		{
-			return -EINVAL;
-		}
-		if(f->index >= FRAMEGRABBER_PIXFMT_MAX)
-		{
-			return -EINVAL;
-		}
-		else
-		{
-			 pixfmt=v4l2_model_get_support_pixformat(f->index);
-			 if(pixfmt ==NULL) return -EINVAL;
-		    //printk("%s..pixfmt=%d.\n",__func__,f->index);
-		    f->index = index;
-		    f->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-		    memcpy(f->description, pixfmt->name, strlen(pixfmt->name));
-		    f->pixelformat=pixfmt->fourcc;
-		}
-	}
-	return 0;
-}
-static void __maybe_unused framegrabber_g_Curr_input_framesize(struct hws_video *dev,int *width,int *height)
-{
-	struct hws_pcie_dev *pdx = dev->dev;
-	int index = dev->index;
-	*width= pdx->m_pVCAPStatus[index][0].dwWidth;
-	*height=pdx->m_pVCAPStatus[index][0].dwHeight;
-}
-static const framegrabber_pixfmt_t *framegrabber_g_out_pixelfmt(struct hws_video *dev)
-{
-	return &support_pixfmts[dev->current_out_pixfmt];
-}
-static int hws_vidioc_g_fmt_vid_cap(struct file *file, void *fh, struct v4l2_format *fmt)
-{
-	struct hws_video *videodev = video_drvdata(file);
-	//struct v4l2_pix_format *pix = &fmt->fmt.pix;
-	const framegrabber_pixfmt_t *pixfmt;
-	v4l2_model_timing_t *p_SupportmodeTiming;
-	//printk( "%s(%d)\n", __func__,videodev->index);
-	//printk( "w=%d,h=%d\n",fmt->fmt.pix.width,fmt->fmt.pix.height);
-	pixfmt=framegrabber_g_out_pixelfmt(videodev);
-	if(pixfmt)
-	{
-		//framegrabber_g_Curr_input_framesize(videodev,&width,&height);
-		p_SupportmodeTiming = v4l2_model_get_support_videoformat(videodev->current_out_size_index);
-		if(p_SupportmodeTiming ==NULL) return -EINVAL;
-		fmt->fmt.pix.width=p_SupportmodeTiming->frame_size.width;
-		fmt->fmt.pix.height=p_SupportmodeTiming->frame_size.height;
-		fmt->fmt.pix.field=V4L2_FIELD_NONE; //Field
-		fmt->fmt.pix.pixelformat  = pixfmt->fourcc;
-		fmt->fmt.pix.bytesperline = (fmt->fmt.pix.width * pixfmt->depth) >> 3;
-		fmt->fmt.pix.sizeimage =	fmt->fmt.pix.height * fmt->fmt.pix.bytesperline;
-		fmt->fmt.pix.colorspace = V4L2_COLORSPACE_REC709;
-		//printk("%s....f->fmt.pix.width=%d.f->fmt.pix.height=%d.\n",__func__,fmt->fmt.pix.width,fmt->fmt.pix.height);
-		return 0;
-	}
-
-	return -EINVAL;
-}
-static v4l2_model_timing_t *Get_input_framesizeIndex(int width,int height)
-{
-	int i;
-	for(i =0;i<V4L2_MODEL_VIDEOFORMAT_NUM;i++)
-	{
-		if((support_videofmt[i].frame_size.width ==width)&&(support_videofmt[i].frame_size.height == height))
-		{
-			return (v4l2_model_timing_t *)&support_videofmt[i];
-		}
-	}
-	return NULL;
-}
-
-static int hws_vidioc_try_fmt_vid_cap(struct file *file, void *fh, struct v4l2_format *f)
-{
-	struct hws_video *videodev = video_drvdata(file);
-	v4l2_model_timing_t *pModeTiming;
-	struct v4l2_pix_format *pix = &f->fmt.pix;
-	const framegrabber_pixfmt_t *fmt;
-	//int TimeingIndex = f->index;
-	//printk( "%s(%d)\n", __func__,videodev->index);
-	//printk( "pix->height =%d  pix->width =%d \n", pix->height,pix->width);
-
-    if (pix->pixelformat == 0) {
-        if (framegrabber_g_support_pixelfmt_by_fourcc(videodev->pixfmt))
-            pix->pixelformat = videodev->pixfmt;
-        else
-            pix->pixelformat = V4L2_PIX_FMT_YUYV;
-    }
-
-	fmt = framegrabber_g_support_pixelfmt_by_fourcc(pix->pixelformat);
-	if(!fmt)
- {
-        pix->pixelformat = V4L2_PIX_FMT_YUYV;
-        fmt = framegrabber_g_support_pixelfmt_by_fourcc(pix->pixelformat);
-        if (!fmt) {
-            printk("%s.. format not support (even fallback)\n", __func__);
-            return -EINVAL;
-        }
-	}
- if (pix->width == 0 || pix->height == 0) {
-        pModeTiming = v4l2_model_get_support_videoformat(videodev->current_out_size_index);
-        if (!pModeTiming) return -EINVAL;
-        pix->width  = pModeTiming->frame_size.width;
-        pix->height = pModeTiming->frame_size.height;
-    }
-	pModeTiming = Get_input_framesizeIndex(pix->width,pix->height);
-	if(!pModeTiming)
-	{
-		printk("%s.. format2 not support  %dX%d\n",__func__,pix->width,pix->height);
-		pModeTiming = v4l2_model_get_support_videoformat(videodev->current_out_size_index);
-		if(pModeTiming ==NULL) return -EINVAL;
-		pix->field = V4L2_FIELD_NONE;
-		pix->width=pModeTiming->frame_size.width;
-		pix->height=pModeTiming->frame_size.height;
-		pix->bytesperline = (pix->width * fmt->depth) >> 3;
-		pix->sizeimage =pix->height * pix->bytesperline;
-		pix->colorspace = V4L2_COLORSPACE_REC709;//V4L2_COLORSPACE_SMPTE170M;
-		pix->priv = 0;
-        //return -EINVAL;
-		return 0;
-	}
-	pix->field = V4L2_FIELD_NONE;
-	pix->width=pModeTiming->frame_size.width;
-	pix->height=pModeTiming->frame_size.height;
-	pix->bytesperline = (pix->width * fmt->depth) >> 3;
-	pix->sizeimage =pix->height * pix->bytesperline;
-	pix->colorspace = V4L2_COLORSPACE_REC709;//V4L2_COLORSPACE_SMPTE170M;
-	pix->priv = 0;
-
-   //printk("%s<<pix->width=%d.pix->height=%d.\n",__func__,pix->width,pix->height);
-	return 0;
-
-
-//----------------------------------
-	return 0;
-}
-static int classic_native_s_fmt(struct file *file, void *priv,struct v4l2_format *f)
-{
-	struct hws_video *videodev = video_drvdata(file);
-	int nVideoFmtIndex;
-	int err;
-	unsigned long flags;
-	struct hws_pcie_dev *pdx = videodev->dev;
-	//printk( "%s()\n", __func__);
-  err = hws_vidioc_try_fmt_vid_cap(file, priv, f);
-    if (err)
-        return err;
-
-	nVideoFmtIndex = v4l2_get_suport_VideoFormatIndex(f);
-	if(nVideoFmtIndex ==-1) return -EINVAL;
-
-	err = hws_vidioc_try_fmt_vid_cap(file, priv, f);
-	if (0 != err)
-		return err;
-    {
-        size_t bytes;
-        bool changed = f->fmt.pix.width != videodev->current_out_width ||
-                       f->fmt.pix.height != videodev->curren_out_height ||
-                       f->fmt.pix.pixelformat != videodev->pixfmt;
-        if (!hws_frame_bytes(f->fmt.pix.width, f->fmt.pix.height, &bytes))
-            return -EINVAL;
-        if (changed && hws_channel_buffers_busy(videodev)) {
-            pr_warn_ratelimited("HwsClassic ch%d: S_FMT %ux%u rejected: buffers allocated (current %ux%u)\n",
-                videodev->index, f->fmt.pix.width, f->fmt.pix.height,
-                videodev->current_out_width, videodev->curren_out_height);
-            return -EBUSY;
-        }
-        if (changed)
-            pr_info_ratelimited("HwsClassic ch%d: output %ux%u -> %ux%u\n",
-                videodev->index, videodev->current_out_width,
-                videodev->curren_out_height, f->fmt.pix.width, f->fmt.pix.height);
-    }
-	spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
-	videodev->current_out_size_index = nVideoFmtIndex;
-	videodev->pixfmt     = f->fmt.pix.pixelformat;
-	videodev->current_out_width      = f->fmt.pix.width;
-	videodev->curren_out_height     = f->fmt.pix.height;
-	//printk("%s<<  current_out_size_index =%d current_out_width=%d.curren_out_height=%d.\n",__func__,videodev->current_out_size_index,videodev->current_out_width ,videodev->curren_out_height );
-	spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
-		return 0;
-}
 static int hws_vidioc_g_std(struct file *file, void *priv, v4l2_std_id *tvnorms)
 {
 	struct hws_video *videodev = video_drvdata(file);
@@ -508,55 +146,6 @@ static int hws_vidioc_s_std(struct file *file, void *priv,v4l2_std_id tvnorms)
 	return 0;
 }
 
-
-static int hws_vidioc_enum_framesizes(struct file *file, void *fh, struct v4l2_frmsizeenum *fsize)
-{
-	//struct hws_video *videodev = video_drvdata(file);
-	const framegrabber_pixfmt_t *pixfmt;
-	v4l2_model_timing_t *p_SupportmodeTiming;
-	int width=0,height=0;
-	int frameRate;
-	//printk( "%s(%d)-FrameIndex=[%d]\n", __func__,videodev->index,fsize->index);
-	//----------------------------
-	pixfmt=framegrabber_g_support_pixelfmt_by_fourcc(fsize->pixel_format);
-	if(pixfmt==NULL)
-	{
-		//printk("%s..\n",__func__);
-		return -EINVAL;
-	}
-	p_SupportmodeTiming = v4l2_model_get_support_videoformat(fsize->index);
-	if(p_SupportmodeTiming == NULL)
-	{
-		//printk("%s. invalid framesize[%d]\n",__func__,fsize->index);
-		return -EINVAL;
-	}
-	width = p_SupportmodeTiming->frame_size.width;
-	height = p_SupportmodeTiming->frame_size.height;
-	frameRate = p_SupportmodeTiming->refresh_rate;
-
-	//printk("%s...supportframesize[%d] width=%d height=%d Framerate=%d..\n",__func__,fsize->index,width,height,frameRate); //12
-	if((width ==0) || (height ==0))
-	{
-		//printk("%s. invalid framesize 2\n",__func__);
-		return -EINVAL;
-	}
-	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-	fsize->pixel_format=pixfmt->fourcc;
-	fsize->discrete.width=width;
-	fsize->discrete.height=height;
-	//fsize->discrete.denominator = frameRate;
-	//fsize->discrete..numerator =1 ;
-	//-------------------------------
-	//width = videodev->current_out_width;
-	//height = videodev->curren_out_height;
-	//fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-	//fsize->pixel_format=videodev->pixfmt;
-	//fsize->discrete.width=width;
-	//fsize->discrete.height=height;
-	return 0;
-
-
-}
 
 static int hws_vidioc_enum_input(struct file *file, void *priv,struct v4l2_input *i)
 {
@@ -608,23 +197,6 @@ static int hws_vidioc_g_input(struct file *file, void *priv, unsigned int *i)
 
 static int hws_vidioc_s_input(struct file *file, void *priv, unsigned int i)
 {
-	#if 0
-	struct hws_video *videodev = video_drvdata(file);
-
-	int Index;
-	v4l2_model_timing_t *p_SupportmodeTiming;
-	Index = i;
-	if(Index <0 ||Index >=V4L2_MODEL_VIDEOFORMAT_NUM)
-	{
-		return   -EINVAL;
-	}
-	p_SupportmodeTiming = v4l2_model_get_support_videoformat(Index);
-	videodev->current_out_size_index = Index;
-	videodev->current_out_width = p_SupportmodeTiming->frame_size.width;
-	videodev->curren_out_height = p_SupportmodeTiming->frame_size.height;
-	printk( "%s(%d)- %dx%d \n", __func__,i,videodev->current_out_width,videodev->curren_out_height);
-	#endif
-	//printk( "%s(%d)\n", __func__,i);
 	return i ? -EINVAL : 0;
 }
 static int vidioc_log_status(struct file *file, void *priv)
@@ -1243,60 +815,7 @@ static int hws_vidioc_streamoff(struct file *file, void *priv, enum v4l2_buf_typ
 
 }
 #endif
-static int hws_vidioc_enum_frameintervals(struct file *file, void *fh,
-                   struct v4l2_frmivalenum *fival)
-{
-	//struct hws_video *videodev = video_drvdata(file);
-	int Index;
-	int FrameRate;
-	v4l2_model_timing_t * pModeTiming;
-	Index = fival->index;
-	//printk( "%s(CH-%d) FrameIndex =%d \n", __func__,videodev->index,Index);
-	if(Index <0 ||Index >=NUM_FRAMERATE_CONTROLS)
-	{
-		return   -EINVAL;
-	}
 
-	FrameRate = v4l2_model_get_support_framerate(Index);
-	if(FrameRate == -1) return -EINVAL;
-	pModeTiming = Get_input_framesizeIndex(fival->width,fival->height);
-	if(pModeTiming == NULL) return -EINVAL;
-	#if 1
-  	fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
-	fival->discrete.numerator=1 ;
-	fival->discrete.denominator=FrameRate;
-   #else
-     fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
-    if (fival->width == 720 && fival->height == 576) {
-        /* just show  25/50 */
-        if (fival->index == 0) {
-            fival->discrete.numerator = 1;
-            fival->discrete.denominator = 25;
-            return 0;
-        } else if (fival->index == 1) {
-            fival->discrete.numerator = 1;
-            fival->discrete.denominator = 50;
-            return 0;
-        }
-        return -EINVAL;
-    } else {
-        /* ohter  30/60 */
-        if (fival->index == 0) {
-            fival->discrete.numerator = 1;
-            fival->discrete.denominator = 30;
-            return 0;
-        } else if (fival->index == 1) {
-            fival->discrete.numerator = 1;
-            fival->discrete.denominator = 60;
-            return 0;
-        }
-        return -EINVAL;
-    }
-   #endif
-
-	//printk( "%s FrameIndex=%d W=%d H=%d  FrameRate=%d \n", __func__,Index,fival->width,fival->height,FrameRate);
-    return 0;
-}
 
 /* forward declaration */
 static const struct vb2_ops hwspcie_video_multi_qops;
@@ -1315,10 +834,10 @@ static const struct v4l2_file_operations hws_fops = {
 
 static const struct v4l2_ioctl_ops hws_ioctl_fops = {
 	.vidioc_querycap = hws_vidioc_querycap,
-	.vidioc_enum_fmt_vid_cap = hws_vidioc_enum_fmt_vid_cap,
-	.vidioc_g_fmt_vid_cap = hws_vidioc_g_fmt_vid_cap,
+	.vidioc_enum_fmt_vid_cap = classic_enum_fmt,
+	.vidioc_g_fmt_vid_cap = classic_get_fmt,
 	.vidioc_s_fmt_vid_cap = classic_s_fmt,
-	.vidioc_try_fmt_vid_cap = hws_vidioc_try_fmt_vid_cap,
+	.vidioc_try_fmt_vid_cap = classic_try_fmt,
 	.vidioc_reqbufs       = classic_reqbufs,
 	.vidioc_prepare_buf   = classic_prepare_buf,
 	.vidioc_create_bufs   = classic_create_bufs,
@@ -1330,8 +849,8 @@ static const struct v4l2_ioctl_ops hws_ioctl_fops = {
 	.vidioc_streamoff     = classic_streamoff,
 	.vidioc_g_std = hws_vidioc_g_std,
 	.vidioc_s_std = hws_vidioc_s_std,
-	.vidioc_enum_framesizes   	= hws_vidioc_enum_framesizes,
-	.vidioc_enum_frameintervals = hws_vidioc_enum_frameintervals,
+	.vidioc_enum_framesizes   	= classic_sizes,
+	.vidioc_enum_frameintervals = classic_intervals,
 	#if LINUX_VERSION_CODE < KERNEL_VERSION(6,13,0)
 		.vidioc_g_ctrl	   = hws_vidioc_g_ctrl,
 		.vidioc_s_ctrl	   = hws_vidioc_s_ctrl,
@@ -1364,7 +883,7 @@ static int hws_queue_setup(struct vb2_queue *q,
 	unsigned long flags;
 	unsigned size;
 	spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
-	size = 2* videodev->current_out_width * videodev->curren_out_height; // 16bit
+	size = classic_output_bytes(videodev);
 	//printk( "%s(%d)->%d[%d?=%d]\n", __func__,videodev->index,videodev->fileindex,sizes[0],size);
 	//printk( "q->num_buffers = %d *num_buffers =%d \n", q->num_buffers,*num_buffers);
 	//if (tot_bufs < 2)
@@ -1404,7 +923,7 @@ static int hws_buffer_prepare(struct vb2_buffer *vb)
 	unsigned long flags;
 	//printk( "%s(W = %d H=%d)\n", __func__,videodev->current_out_width,videodev->curren_out_height);
 	spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
-	size = 2* videodev->current_out_width * videodev->curren_out_height; // 16bit
+	size = classic_output_bytes(videodev);
 	if (vb2_plane_size(vb, 0) < size)
 	{
 		spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
@@ -1527,63 +1046,6 @@ static const struct vb2_ops hwspcie_video_qops = {
 /*
  * B1 multi-consumer vb2 ops: q->drv_priv is struct hws_vfh_ctx
  */
-static int hws_queue_setup_multi(struct vb2_queue *q,
-               unsigned int *num_buffers, unsigned int *num_planes,
-               unsigned int sizes[], struct device *alloc_devs[])
-{
-    struct hws_vfh_ctx *ctx = q->drv_priv;
-    struct hws_video *videodev = ctx->video;
-    struct hws_pcie_dev *pdx = videodev->dev;
-    unsigned long flags;
-    size_t size;
-    bool valid;
-
-    spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
-    valid = hws_frame_bytes(videodev->current_out_width,
-                            videodev->curren_out_height, &size);
-    spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
-    if (!valid)
-        return -EINVAL;
-
-    if (*num_planes) {
-        if (*num_planes != 1 || sizes[0] < size)
-            return -EINVAL;
-        return 0;
-    }
-
-    *num_planes = 1;
-    sizes[0] = size;
-    pr_info_ratelimited("HwsClassic ch%d: queue buffers=%u bytes=%zu\n",
-                        videodev->index, *num_buffers, size);
-    return 0;
-}
-
-static int hws_buffer_prepare_multi(struct vb2_buffer *vb)
-{
-    struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
-    struct hwsvideo_buffer *buf = container_of(vbuf, struct hwsvideo_buffer, vb);
-    struct hws_vfh_ctx *ctx = vb->vb2_queue->drv_priv;
-    struct hws_video *videodev = ctx->video;
-    struct hws_pcie_dev *pdx = videodev->dev;
-    unsigned long flags;
-    size_t size;
-    bool valid;
-
-    spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
-    valid = hws_frame_bytes(videodev->current_out_width,
-                            videodev->curren_out_height, &size);
-    spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
-    if (!valid)
-        return -EINVAL;
-
-    if (vb2_plane_size(vb, 0) < size)
-        return -EINVAL;
-
-    vb2_set_plane_payload(vb, 0, size);
-    buf->mem = vb2_plane_vaddr(vb, 0);
-    return buf->mem ? 0 : -EFAULT;
-}
-
 static void hws_buffer_queue_multi(struct vb2_buffer *vb)
 {
     struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
@@ -1631,8 +1093,7 @@ static void hws_stop_streaming_multi(struct vb2_queue *q)
     int users;
 
     classic_detach(ctx);
-    /* Worker holds this lock through buffer_done. Acquiring it is the
-     * in-flight completion barrier; do not cancel_work_sync under this lock. */
+    /* Detach drains pending conversions before we stop the hardware. */
     spin_lock_irqsave(&video->dev->videoslock[video->index], flags);
     if (ctx->streaming) {
         ctx->streaming = false;
@@ -3221,7 +2682,7 @@ static void FillYUU2(BYTE *pSrc,BYTE *pOut, int nw,int nh,int interlace)
 }
 
 //--------------------------------
-/* Caller holds videoslock through completion, excluding streamoff/release. */
+/* The cache writer mutex covers both frame generation and delivery. */
 
 static void video_data_process(struct work_struct *p_work)
 {
