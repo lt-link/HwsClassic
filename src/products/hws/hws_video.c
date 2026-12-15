@@ -1,0 +1,5762 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Longtimetech HWS V4L2 driver
+ * Copyright (C) 2025 Longtimetech
+ */
+
+#include <linux/pci.h>
+#include <linux/kernel.h>
+#include <linux/ratelimit.h>
+#include <media/videobuf2-core.h>
+#include <media/v4l2-device.h>
+#include <media/videobuf2-dma-contig.h>
+#include <media/videobuf2-vmalloc.h>
+#include <media/videobuf2-dma-contig.h>
+#include <sound/core.h>
+#include <sound/control.h>
+#include <sound/pcm.h>
+#include <sound/rawmidi.h>
+#include <sound/initval.h>
+#include <media/v4l2-ctrls.h>
+#include <media/v4l2-device.h>
+#include "hws.h"
+#include "hws_reg.h"
+#include "../../hws_compat.h"
+#include "../../classic.h"
+
+static void hws_adapters_init(struct hws_pcie_dev *dev);
+static void hws_get_video_param(struct hws_pcie_dev *dev,int index);
+//static void StartDma(int index);
+//static void StopDma(int index);
+static int StartVideoCapture(struct hws_pcie_dev *pdx,int index);
+static int StartAudioCapture(struct hws_pcie_dev *pdx,int index);
+static void StopAudioCapture(struct hws_pcie_dev *pdx,int index);
+static void StopVideoCapture(struct hws_pcie_dev *pdx,int index);
+static void InitVideoSys(struct hws_pcie_dev *pdx,int set);
+
+/* No per-frame logging. All diagnostics below are event-only and rate limited. */
+#define HWS_FRAME_CAPACITY ((size_t)MAX_VIDEO_HW_W * MAX_VIDEO_HW_H * 2)
+
+static bool hws_frame_bytes(int w, int h, size_t *bytes)
+{
+    /* Also permits the existing 1080x1920 portrait output. */
+    if (w <= 0 || h <= 0 || (w & 1) || (h & 1) ||
+        w > MAX_VIDEO_HW_W || h > MAX_VIDEO_HW_W)
+        return false;
+    *bytes = (size_t)w * h * 2;
+    return *bytes <= HWS_FRAME_CAPACITY;
+}
+
+/* Caller holds ioctl_lock; release uses the same lock. No sleeping under spinlock. */
+static bool hws_channel_buffers_busy(struct hws_video *video)
+{
+    struct hws_vfh_ctx *ctx;
+    unsigned long flags;
+    bool busy = false;
+
+    spin_lock_irqsave(&video->consumers_lock, flags);
+    list_for_each_entry(ctx, &video->consumers, node) {
+        if (vb2_is_busy(&ctx->vbq)) {
+            busy = true;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&video->consumers_lock, flags);
+    return busy;
+}
+
+//------------------------
+
+static	void VideoScaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void FHD_To_HD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void HD_To_FHD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void FHD_To_800X600_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void HD_To_800X600_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void SD_PAL_To_SD_NTSC_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void SD_NTSC_To_SD_PAL_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void SD_PAL_To_FHD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void SD_PAL_To_HD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void SD_NTSC_To_FHD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void SD_NTSC_To_HD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void V1280X1024_To_FHD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void V1280X1024_To_HD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void V1280X1024_To_800X600_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void FHD_To_SD_NTSC_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void FHD_To_SD_PAL_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void HD_To_SD_NTSC_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void HD_To_SD_PAL_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void V1280X1024_NTSC_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void V1280X1024_PAL_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+static	void All_VideoScaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h);
+//---------------------------
+static const v4l2_model_timing_t support_videofmt[]= {
+	[V4L2_MODEL_VIDEOFORMAT_1920X1080P60]	= V4L2_MODEL_TIMING(1920,1080,60,0),
+	[V4L2_MODEL_VIDEOFORMAT_1280X720P60]	= V4L2_MODEL_TIMING(1280,720,60,0),
+    [V4L2_MODEL_VIDEOFORMAT_720X480P60]		= V4L2_MODEL_TIMING(720,480,60,0),
+    [V4L2_MODEL_VIDEOFORMAT_720X576P50]		= V4L2_MODEL_TIMING(720,576,50,0),
+    [V4L2_MODEL_VIDEOFORMAT_800X600P60]		= V4L2_MODEL_TIMING(800,600,60,0),
+	[V4L2_MODEL_VIDEOFORMAT_640X480P60]		= V4L2_MODEL_TIMING(640,480,60,0),
+    [V4L2_MODEL_VIDEOFORMAT_1024X768P60]	= V4L2_MODEL_TIMING(1024,768,60,0),
+    [V4L2_MODEL_VIDEOFORMAT_1280X768P60]	= V4L2_MODEL_TIMING(1280,768,60,0),
+    [V4L2_MODEL_VIDEOFORMAT_1280X800P60]	= V4L2_MODEL_TIMING(1280,800,60,0),
+    [V4L2_MODEL_VIDEOFORMAT_1280X1024P60]	= V4L2_MODEL_TIMING(1280,1024,60,0),
+    [V4L2_MODEL_VIDEOFORMAT_1360X768P60]	= V4L2_MODEL_TIMING(1360,768,60,0),
+    [V4L2_MODEL_VIDEOFORMAT_1440X900P60]	= V4L2_MODEL_TIMING(1440,900,60,0),
+    [V4L2_MODEL_VIDEOFORMAT_1680X1050P60]	= V4L2_MODEL_TIMING(1680,1050,60,0),
+    [V4L2_MODEL_VIDEOFORMAT_1080X1920P60]	= V4L2_MODEL_TIMING(1080,1920,60,0),
+    #if 0
+    [V4L2_MODEL_VIDEOFORMAT_1920X1200P60]	= V4L2_MODEL_TIMING(1920,1200,60,0),
+    [V4L2_MODEL_VIDEOFORMAT_2560X1080P60]	= V4L2_MODEL_TIMING(2560,1080,60,0),
+    [V4L2_MODEL_VIDEOFORMAT_2560X1440P60]	= V4L2_MODEL_TIMING(2560,1440,60,0),
+    [V4L2_MODEL_VIDEOFORMAT_3840X2160P60]	= V4L2_MODEL_TIMING(3840,2160,60,0),
+    [V4L2_MODEL_VIDEOFORMAT_4096X2160P60]	= V4L2_MODEL_TIMING(4096,2160,60,0),
+    #endif
+};
+static const framegrabber_pixfmt_t support_pixfmts[] = {
+
+	[FRAMEGRABBER_PIXFMT_YUYV]={ //YUYV index=0
+		.name     = "4:2:2, packed, YUYV",
+		.fourcc   = V4L2_PIX_FMT_YUYV,
+		.depth    = 16,
+		.is_yuv   = true,
+		.pixfmt_out = YUYV,
+	},
+	#if 0
+	[FRAMEGRABBER_PIXFMT_UYVY]={ //UYVY
+		.name     = "4:2:2, packed, UYVY",
+		.fourcc   = V4L2_PIX_FMT_UYVY,
+		.depth    = 16,
+		.is_yuv   = true,
+		.pixfmt_out = UYVY,
+	},
+	[FRAMEGRABBER_PIXFMT_YVYU]={ //YVYU
+		.name     = "4:2:2, packed, YVYU",
+		.fourcc   = V4L2_PIX_FMT_YVYU,
+		.depth    = 16,
+		.is_yuv   = true,
+		.pixfmt_out = YVYU,
+	},
+
+	[FRAMEGRABBER_PIXFMT_VYUY]={ //VYUY
+		.name     = "4:2:2, packed, VYUY",
+		.fourcc   = V4L2_PIX_FMT_VYUY,
+		.depth    = 16,
+		.is_yuv   = true,
+		.pixfmt_out = VYUY,
+	},
+
+	[FRAMEGRABBER_PIXFMT_RGB565]={ //RGBP
+		.name     = "RGB565 (LE)",
+		.fourcc   = V4L2_PIX_FMT_RGB565, /* gggbbbbb rrrrrggg */
+		.depth    = 16,
+		.is_yuv   = false,
+		.pixfmt_out = RGBP,
+	},
+	[FRAMEGRABBER_PIXFMT_RGB565X]={ //RGBR
+		.name     = "RGB565 (BE)",
+		.fourcc   = V4L2_PIX_FMT_RGB565X, /* rrrrrggg gggbbbbb */
+		.depth    = 16,
+		.is_yuv   = false,
+		.pixfmt_out = RGBR,
+	},
+	[FRAMEGRABBER_PIXFMT_RGB555]={ //RGBO
+		.name     = "RGB555 (LE)",
+		.fourcc   = V4L2_PIX_FMT_RGB555, /* gggbbbbb arrrrrgg */
+		.depth    = 16,
+		.is_yuv   = false,
+		.pixfmt_out = RGBO,
+	},
+	[FRAMEGRABBER_PIXFMT_RGB555X]={ //RGBQ
+		.name     = "RGB555 (BE)",
+		.fourcc   = V4L2_PIX_FMT_RGB555X, /* arrrrrgg gggbbbbb */
+		.depth    = 16,
+		.is_yuv   = false,
+		.pixfmt_out = RGBQ,
+	},
+	[FRAMEGRABBER_PIXFMT_RGB24]={ //RGB3 index=8
+		.name     = "RGB24 (LE)",
+		.fourcc   = V4L2_PIX_FMT_RGB24, /* rgb */
+		.depth    = 24,
+		.is_yuv   = false,
+		.pixfmt_out = RGB3,
+	},
+
+	[FRAMEGRABBER_PIXFMT_BGR24]={ //BGR3
+		.name     = "RGB24 (BE)",
+		.fourcc   = V4L2_PIX_FMT_BGR24, /* bgr */
+		.depth    = 24,
+		.is_yuv   = false,
+		.pixfmt_out = BGR3,
+	},
+	[FRAMEGRABBER_PIXFMT_RGB32]={ //RGB4
+		.name     = "RGB32 (LE)",
+		.fourcc   = V4L2_PIX_FMT_RGB32, /* argb */
+		.depth    = 32,
+		.is_yuv   = false,
+		.pixfmt_out = RGB4,
+	},
+	[FRAMEGRABBER_PIXFMT_BGR32]={ //BGR4
+		.name     = "RGB32 (BE)",
+		.fourcc   = V4L2_PIX_FMT_BGR32, /* bgra */
+		.depth    = 32,
+		.is_yuv   = false,
+		.pixfmt_out = BGR4,
+	},
+	#endif
+};
+
+static const int framegrabber_support_refreshrate[]= {
+    [REFRESHRATE_15]=15,
+    [REFRESHRATE_24]=24,
+    [REFRESHRATE_25]=25,
+    [REFRESHRATE_30]=30,
+    [REFRESHRATE_50]=50,
+    [REFRESHRATE_60]=60,
+    [REFRESHRATE_100]=100,
+    [REFRESHRATE_120]=120,
+    [REFRESHRATE_144]=144,
+    [REFRESHRATE_240]=240,
+};
+#define NUM_FRAMERATE_CONTROLS (ARRAY_SIZE(framegrabber_support_refreshrate))
+
+//-------------------------------------------
+#include "../../classic_rate.h"
+
+static int  v4l2_model_get_support_framerate(int index)
+{
+	if(index <0 ||index >=NUM_FRAMERATE_CONTROLS)
+		return -1;
+
+	return (framegrabber_support_refreshrate[index]);
+}
+
+static int v4l2_get_suport_VideoFormatIndex(struct v4l2_format *fmt)
+{
+	struct v4l2_pix_format *pix = &fmt->fmt.pix;
+	int index;
+	int videoIndex=-1;
+	for(index=0; index<V4L2_MODEL_VIDEOFORMAT_NUM;index++)
+	{
+		if((pix->width==support_videofmt[index].frame_size.width)&&(pix->height==support_videofmt[index].frame_size.height))
+		{
+			videoIndex = index;
+			break;
+		}
+	}
+	return videoIndex;
+}
+static v4l2_model_timing_t *v4l2_model_get_support_videoformat(int index)
+{
+	if(index <0 ||index >=V4L2_MODEL_VIDEOFORMAT_NUM)
+			return NULL;
+
+	return (v4l2_model_timing_t *)&support_videofmt[index];
+}
+
+
+static framegrabber_pixfmt_t *v4l2_model_get_support_pixformat(int index)
+{
+	if(index <0 ||index >=ARRAY_SIZE(support_pixfmts))
+			return NULL;
+
+	return (framegrabber_pixfmt_t *)&support_pixfmts[index];
+}
+static const framegrabber_pixfmt_t *framegrabber_g_support_pixelfmt_by_fourcc(u32 fourcc)
+{
+	int i;
+	int pixfmt_index=-1;
+	for(i=0;i<FRAMEGRABBER_PIXFMT_MAX;i++)
+	{
+		if(support_pixfmts[i].fourcc==fourcc)
+		{
+
+			pixfmt_index=i;
+			break;
+		}
+	}
+	if(pixfmt_index==-1)
+			return NULL;
+
+	return &support_pixfmts[pixfmt_index];
+}
+
+static int hws_vidioc_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
+{
+	struct hws_video *videodev = video_drvdata(file);
+	struct hws_pcie_dev *dev = videodev->dev;
+	int vi_index;
+	vi_index = videodev->index+1+dev->m_Device_PortID*dev->m_nCurreMaxVideoChl;
+	//printk( "%s\n", __func__);
+	strcpy(cap->driver, KBUILD_MODNAME);
+	sprintf(cap->card, "%s %d",HWS_VIDEO_NAME,vi_index);
+	snprintf(cap->bus_info, sizeof(cap->bus_info), "PCI:%s", pci_name(dev->pdev));
+	cap->device_caps =	V4L2_CAP_VIDEO_CAPTURE |V4L2_CAP_STREAMING;
+	cap->capabilities = cap->device_caps | V4L2_CAP_DEVICE_CAPS;
+	classic_log_caps(file, cap);
+	//printk( "%s(IN END  )\n", __func__);
+	return 0;
+}
+static int hws_vidioc_enum_fmt_vid_cap(struct file *file, void *priv_fh,struct v4l2_fmtdesc *f)
+{
+	struct hws_video *videodev = video_drvdata(file);
+	int index = f->index;
+	//printk( "%s(%d)\n", __func__,videodev->index);
+	//printk( "%s(f->index = %d)\n", __func__,f->index);
+
+	if(f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+	{
+		printk("%s.\n",__func__);
+		return -EINVAL;
+	}
+	if(videodev)
+	{
+		const framegrabber_pixfmt_t *pixfmt;
+		if(f->index <0)
+		{
+			return -EINVAL;
+		}
+		if(f->index >= FRAMEGRABBER_PIXFMT_MAX)
+		{
+			return -EINVAL;
+		}
+		else
+		{
+			 pixfmt=v4l2_model_get_support_pixformat(f->index);
+			 if(pixfmt ==NULL) return -EINVAL;
+		    //printk("%s..pixfmt=%d.\n",__func__,f->index);
+		    f->index = index;
+		    f->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		    memcpy(f->description, pixfmt->name, strlen(pixfmt->name));
+		    f->pixelformat=pixfmt->fourcc;
+		}
+	}
+	return 0;
+}
+static void __maybe_unused framegrabber_g_Curr_input_framesize(struct hws_video *dev,int *width,int *height)
+{
+	struct hws_pcie_dev *pdx = dev->dev;
+	int index = dev->index;
+	*width= pdx->m_pVCAPStatus[index][0].dwWidth;
+	*height=pdx->m_pVCAPStatus[index][0].dwHeight;
+}
+static const framegrabber_pixfmt_t *framegrabber_g_out_pixelfmt(struct hws_video *dev)
+{
+	return &support_pixfmts[dev->current_out_pixfmt];
+}
+static int hws_vidioc_g_fmt_vid_cap(struct file *file, void *fh, struct v4l2_format *fmt)
+{
+	struct hws_video *videodev = video_drvdata(file);
+	//struct v4l2_pix_format *pix = &fmt->fmt.pix;
+	const framegrabber_pixfmt_t *pixfmt;
+	v4l2_model_timing_t *p_SupportmodeTiming;
+	//printk( "%s(%d)\n", __func__,videodev->index);
+	//printk( "w=%d,h=%d\n",fmt->fmt.pix.width,fmt->fmt.pix.height);
+	pixfmt=framegrabber_g_out_pixelfmt(videodev);
+	if(pixfmt)
+	{
+		//framegrabber_g_Curr_input_framesize(videodev,&width,&height);
+		p_SupportmodeTiming = v4l2_model_get_support_videoformat(videodev->current_out_size_index);
+		if(p_SupportmodeTiming ==NULL) return -EINVAL;
+		fmt->fmt.pix.width=p_SupportmodeTiming->frame_size.width;
+		fmt->fmt.pix.height=p_SupportmodeTiming->frame_size.height;
+		fmt->fmt.pix.field=V4L2_FIELD_NONE; //Field
+		fmt->fmt.pix.pixelformat  = pixfmt->fourcc;
+		fmt->fmt.pix.bytesperline = (fmt->fmt.pix.width * pixfmt->depth) >> 3;
+		fmt->fmt.pix.sizeimage =	fmt->fmt.pix.height * fmt->fmt.pix.bytesperline;
+		fmt->fmt.pix.colorspace = V4L2_COLORSPACE_REC709;
+		//printk("%s....f->fmt.pix.width=%d.f->fmt.pix.height=%d.\n",__func__,fmt->fmt.pix.width,fmt->fmt.pix.height);
+		return 0;
+	}
+
+	return -EINVAL;
+}
+static v4l2_model_timing_t *Get_input_framesizeIndex(int width,int height)
+{
+	int i;
+	for(i =0;i<V4L2_MODEL_VIDEOFORMAT_NUM;i++)
+	{
+		if((support_videofmt[i].frame_size.width ==width)&&(support_videofmt[i].frame_size.height == height))
+		{
+			return (v4l2_model_timing_t *)&support_videofmt[i];
+		}
+	}
+	return NULL;
+}
+
+static int hws_vidioc_try_fmt_vid_cap(struct file *file, void *fh, struct v4l2_format *f)
+{
+	struct hws_video *videodev = video_drvdata(file);
+	v4l2_model_timing_t *pModeTiming;
+	struct v4l2_pix_format *pix = &f->fmt.pix;
+	const framegrabber_pixfmt_t *fmt;
+	//int TimeingIndex = f->index;
+	//printk( "%s(%d)\n", __func__,videodev->index);
+	//printk( "pix->height =%d  pix->width =%d \n", pix->height,pix->width);
+
+    if (pix->pixelformat == 0) {
+        if (framegrabber_g_support_pixelfmt_by_fourcc(videodev->pixfmt))
+            pix->pixelformat = videodev->pixfmt;
+        else
+            pix->pixelformat = V4L2_PIX_FMT_YUYV;
+    }
+
+	fmt = framegrabber_g_support_pixelfmt_by_fourcc(pix->pixelformat);
+	if(!fmt)
+ {
+        pix->pixelformat = V4L2_PIX_FMT_YUYV;
+        fmt = framegrabber_g_support_pixelfmt_by_fourcc(pix->pixelformat);
+        if (!fmt) {
+            printk("%s.. format not support (even fallback)\n", __func__);
+            return -EINVAL;
+        }
+	}
+ if (pix->width == 0 || pix->height == 0) {
+        pModeTiming = v4l2_model_get_support_videoformat(videodev->current_out_size_index);
+        if (!pModeTiming) return -EINVAL;
+        pix->width  = pModeTiming->frame_size.width;
+        pix->height = pModeTiming->frame_size.height;
+    }
+	pModeTiming = Get_input_framesizeIndex(pix->width,pix->height);
+	if(!pModeTiming)
+	{
+		printk("%s.. format2 not support  %dX%d\n",__func__,pix->width,pix->height);
+		pModeTiming = v4l2_model_get_support_videoformat(videodev->current_out_size_index);
+		if(pModeTiming ==NULL) return -EINVAL;
+		pix->field = V4L2_FIELD_NONE;
+		pix->width=pModeTiming->frame_size.width;
+		pix->height=pModeTiming->frame_size.height;
+		pix->bytesperline = (pix->width * fmt->depth) >> 3;
+		pix->sizeimage =pix->height * pix->bytesperline;
+		pix->colorspace = V4L2_COLORSPACE_REC709;//V4L2_COLORSPACE_SMPTE170M;
+		pix->priv = 0;
+        //return -EINVAL;
+		return 0;
+	}
+	pix->field = V4L2_FIELD_NONE;
+	pix->width=pModeTiming->frame_size.width;
+	pix->height=pModeTiming->frame_size.height;
+	pix->bytesperline = (pix->width * fmt->depth) >> 3;
+	pix->sizeimage =pix->height * pix->bytesperline;
+	pix->colorspace = V4L2_COLORSPACE_REC709;//V4L2_COLORSPACE_SMPTE170M;
+	pix->priv = 0;
+
+   //printk("%s<<pix->width=%d.pix->height=%d.\n",__func__,pix->width,pix->height);
+	return 0;
+
+
+//----------------------------------
+	return 0;
+}
+static int classic_native_s_fmt(struct file *file, void *priv,struct v4l2_format *f)
+{
+	struct hws_video *videodev = video_drvdata(file);
+	int nVideoFmtIndex;
+	int err;
+	unsigned long flags;
+	struct hws_pcie_dev *pdx = videodev->dev;
+	//printk( "%s()\n", __func__);
+  err = hws_vidioc_try_fmt_vid_cap(file, priv, f);
+    if (err)
+        return err;
+
+	nVideoFmtIndex = v4l2_get_suport_VideoFormatIndex(f);
+	if(nVideoFmtIndex ==-1) return -EINVAL;
+
+	err = hws_vidioc_try_fmt_vid_cap(file, priv, f);
+	if (0 != err)
+		return err;
+    {
+        size_t bytes;
+        bool changed = f->fmt.pix.width != videodev->current_out_width ||
+                       f->fmt.pix.height != videodev->curren_out_height ||
+                       f->fmt.pix.pixelformat != videodev->pixfmt;
+        if (!hws_frame_bytes(f->fmt.pix.width, f->fmt.pix.height, &bytes))
+            return -EINVAL;
+        if (changed && hws_channel_buffers_busy(videodev)) {
+            pr_warn_ratelimited("HwsClassic ch%d: S_FMT %ux%u rejected: buffers allocated (current %ux%u)\n",
+                videodev->index, f->fmt.pix.width, f->fmt.pix.height,
+                videodev->current_out_width, videodev->curren_out_height);
+            return -EBUSY;
+        }
+        if (changed)
+            pr_info_ratelimited("HwsClassic ch%d: output %ux%u -> %ux%u\n",
+                videodev->index, videodev->current_out_width,
+                videodev->curren_out_height, f->fmt.pix.width, f->fmt.pix.height);
+    }
+	spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
+	videodev->current_out_size_index = nVideoFmtIndex;
+	videodev->pixfmt     = f->fmt.pix.pixelformat;
+	videodev->current_out_width      = f->fmt.pix.width;
+	videodev->curren_out_height     = f->fmt.pix.height;
+	//printk("%s<<  current_out_size_index =%d current_out_width=%d.curren_out_height=%d.\n",__func__,videodev->current_out_size_index,videodev->current_out_width ,videodev->curren_out_height );
+	spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
+		return 0;
+}
+static int hws_vidioc_g_std(struct file *file, void *priv, v4l2_std_id *tvnorms)
+{
+	struct hws_video *videodev = video_drvdata(file);
+	//printk( "%s()\n", __func__);
+	*tvnorms = videodev->std;
+	return 0;
+}
+
+static int hws_vidioc_s_std(struct file *file, void *priv,v4l2_std_id tvnorms)
+{
+	struct hws_video *videodev = video_drvdata(file);
+	//printk( "%s()\n", __func__);
+	videodev->std = tvnorms;
+	return 0;
+}
+
+
+static int hws_vidioc_enum_framesizes(struct file *file, void *fh, struct v4l2_frmsizeenum *fsize)
+{
+	//struct hws_video *videodev = video_drvdata(file);
+	const framegrabber_pixfmt_t *pixfmt;
+	v4l2_model_timing_t *p_SupportmodeTiming;
+	int width=0,height=0;
+	int frameRate;
+	//printk( "%s(%d)-FrameIndex=[%d]\n", __func__,videodev->index,fsize->index);
+	//----------------------------
+	pixfmt=framegrabber_g_support_pixelfmt_by_fourcc(fsize->pixel_format);
+	if(pixfmt==NULL)
+	{
+		//printk("%s..\n",__func__);
+		return -EINVAL;
+	}
+	p_SupportmodeTiming = v4l2_model_get_support_videoformat(fsize->index);
+	if(p_SupportmodeTiming == NULL)
+	{
+		//printk("%s. invalid framesize[%d]\n",__func__,fsize->index);
+		return -EINVAL;
+	}
+	width = p_SupportmodeTiming->frame_size.width;
+	height = p_SupportmodeTiming->frame_size.height;
+	frameRate = p_SupportmodeTiming->refresh_rate;
+
+	//printk("%s...supportframesize[%d] width=%d height=%d Framerate=%d..\n",__func__,fsize->index,width,height,frameRate); //12
+	if((width ==0) || (height ==0))
+	{
+		//printk("%s. invalid framesize 2\n",__func__);
+		return -EINVAL;
+	}
+	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+	fsize->pixel_format=pixfmt->fourcc;
+	fsize->discrete.width=width;
+	fsize->discrete.height=height;
+	//fsize->discrete.denominator = frameRate;
+	//fsize->discrete..numerator =1 ;
+	//-------------------------------
+	//width = videodev->current_out_width;
+	//height = videodev->curren_out_height;
+	//fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+	//fsize->pixel_format=videodev->pixfmt;
+	//fsize->discrete.width=width;
+	//fsize->discrete.height=height;
+	return 0;
+
+
+}
+
+static int hws_vidioc_enum_input(struct file *file, void *priv,struct v4l2_input *i)
+{
+	//struct hws_video *videodev = video_drvdata(file);
+	int Index;
+	Index = i->index;
+	//printk( "%s(%d)-%d Index =%d \n", __func__,videodev->index,i->index,Index);
+	if(Index >0)
+	{
+		return   -EINVAL;
+	}
+	i->type = V4L2_INPUT_TYPE_CAMERA;
+	strcpy(i->name, KBUILD_MODNAME);
+	i->std = V4L2_STD_NTSC_M;
+	i->capabilities = 0;
+	i->status=0;
+
+	return 0;
+}
+
+static int hws_vidioc_g_input(struct file *file, void *priv, unsigned int *i)
+{
+	//struct hws_video *videodev = video_drvdata(file);
+	int Index;
+	Index = *i;
+	//printk( "%s(%d)-index =%d\n", __func__,videodev->index,Index);
+
+	#if 0
+	if(Index <0 ||Index >=V4L2_MODEL_VIDEOFORMAT_NUM)
+	{
+		return   -EINVAL;
+	}
+	else
+	{
+		*i = Index;
+	}
+	#else
+	if(Index >0)
+	{
+		return   -EINVAL;
+	}
+	else
+	{
+		*i = 0;
+	}
+	#endif
+	return 0;
+}
+
+static int hws_vidioc_s_input(struct file *file, void *priv, unsigned int i)
+{
+	#if 0
+	struct hws_video *videodev = video_drvdata(file);
+
+	int Index;
+	v4l2_model_timing_t *p_SupportmodeTiming;
+	Index = i;
+	if(Index <0 ||Index >=V4L2_MODEL_VIDEOFORMAT_NUM)
+	{
+		return   -EINVAL;
+	}
+	p_SupportmodeTiming = v4l2_model_get_support_videoformat(Index);
+	videodev->current_out_size_index = Index;
+	videodev->current_out_width = p_SupportmodeTiming->frame_size.width;
+	videodev->curren_out_height = p_SupportmodeTiming->frame_size.height;
+	printk( "%s(%d)- %dx%d \n", __func__,i,videodev->current_out_width,videodev->curren_out_height);
+	#endif
+	//printk( "%s(%d)\n", __func__,i);
+	return i ? -EINVAL : 0;
+}
+static int vidioc_log_status(struct file *file, void *priv)
+{
+	//printk( "%s()\n", __func__);
+	return 0;
+}
+
+static ssize_t hws_read(struct file *file,char *buf,size_t count, loff_t *ppos)
+{
+	//printk( "%s()\n", __func__);
+	return -1;
+
+}
+
+static inline struct hws_vfh_ctx *hws_ctx_from_file(struct file *file)
+{
+    return container_of(file->private_data, struct hws_vfh_ctx, fh);
+}
+
+/* B1 multi-consumer vb2 ops (per-file queue). Defined later in this file. */
+static const struct vb2_ops hwspcie_video_multi_qops;
+
+static int hws_open(struct file *file)
+{
+    struct hws_video *videodev = video_drvdata(file);
+    struct hws_pcie_dev *pdx = videodev->dev;
+    unsigned long flags;
+    struct hws_vfh_ctx *ctx;
+    struct vb2_queue *q;
+    int ret;
+
+    ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+    if (!ctx)
+        return -ENOMEM;
+
+    ctx->video = videodev;
+    INIT_LIST_HEAD(&ctx->buf_queue);
+    spin_lock_init(&ctx->qlock);
+    ctx->streaming = false;
+
+    /* v4l2 file-handle */
+    v4l2_fh_init(&ctx->fh, &videodev->vdev);
+    file->private_data = &ctx->fh;
+    HWS_V4L2_FH_ADD(&ctx->fh, file);
+
+    /* per-file vb2 queue */
+    q = &ctx->vbq;
+    memset(q, 0, sizeof(*q));
+    q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    q->io_modes = VB2_READ | VB2_MMAP | VB2_USERPTR;
+    q->gfp_flags = GFP_KERNEL | __GFP_ZERO;//GFP_DMA32;
+    q->drv_priv = ctx;
+    q->buf_struct_size = sizeof(struct hwsvideo_buffer);
+    q->ops = &hwspcie_video_multi_qops;
+    q->mem_ops = &vb2_vmalloc_memops;
+    q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+    q->lock = &videodev->ioctl_lock; /* we use our own locks */
+    q->dev = &pdx->pdev->dev;
+
+    ret = vb2_queue_init(q);
+    if (ret) {
+        HWS_V4L2_FH_DEL(&ctx->fh,file);
+        v4l2_fh_exit(&ctx->fh);
+        kfree(ctx);
+        file->private_data = NULL;
+        return ret;
+    }
+    spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
+    videodev->fileindex++;
+    spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
+
+    /* add to consumers list */
+    spin_lock_irqsave(&videodev->consumers_lock, flags);
+    list_add_tail(&ctx->node, &videodev->consumers);
+    spin_unlock_irqrestore(&videodev->consumers_lock, flags);
+
+    return 0;
+}
+
+
+//-------------------
+static const struct v4l2_queryctrl g_no_ctrl = {
+	.name  = "42",
+	.flags = V4L2_CTRL_FLAG_DISABLED,
+};
+static struct v4l2_queryctrl g_hws_ctrls[] =
+{
+	#if 1
+	{
+		V4L2_CID_BRIGHTNESS,           //id
+		V4L2_CTRL_TYPE_INTEGER,        //type
+		"Brightness",                  //name[32]
+		MIN_VAMP_BRIGHTNESS_UNITS,     //minimum
+		MAX_VAMP_BRIGHTNESS_UNITS,     //maximum
+        1,                             //step
+		BrightnessDefault,             //default_value
+		0,                             //flags
+	    { 0, 0 },                      //reserved[2]
+	},
+	{
+		V4L2_CID_CONTRAST,             //id
+		V4L2_CTRL_TYPE_INTEGER,        //type
+		"Contrast",                    //name[32]
+		MIN_VAMP_CONTRAST_UNITS,       //minimum
+		MAX_VAMP_CONTRAST_UNITS,       //maximum
+        1,                             //step
+		ContrastDefault,               //default_value
+		0,                             //flags
+	    { 0, 0 },                      //reserved[2]
+	},
+	{
+		V4L2_CID_SATURATION,           //id
+		V4L2_CTRL_TYPE_INTEGER,        //type
+		"Saturation",                  //name[32]
+		MIN_VAMP_SATURATION_UNITS,     //minimum
+		MAX_VAMP_SATURATION_UNITS,     //maximum
+        1,                             //step
+		SaturationDefault,             //default_value
+		0,                             //flags
+	    { 0, 0 },                      //reserved[2]
+	},
+	{
+		V4L2_CID_HUE,                  //id
+		V4L2_CTRL_TYPE_INTEGER,        //type
+		"Hue",                         //name[32]
+		MIN_VAMP_HUE_UNITS,            //minimum
+		MAX_VAMP_HUE_UNITS,            //maximum
+        1,                             //step
+		HueDefault,                    //default_value
+		0,                             //flags
+	    { 0, 0 },                      //reserved[2]
+	},
+	#endif
+	#if 0
+	{
+		V4L2_CID_AUTOGAIN,           //id
+		V4L2_CTRL_TYPE_INTEGER,        //type
+		"Hdcp enable",                 //name[32]
+		0,                             //minimum
+		1,                             //maximum
+		1,                             //step
+		0,                             //default_value
+		0,                             //flags
+		{ 0, 0 },                      //reserved[2]
+	},
+	{
+		V4L2_CID_GAIN,           //id
+		V4L2_CTRL_TYPE_INTEGER,        //type
+		"Sample rate",                        //name[32]
+		48000,                             //minimum
+		48000,                             //maximum
+		1,                             //step
+		48000,                             //default_value
+		0,                             //flags
+		{ 0, 0 },                      //reserved[2]
+	}
+	#endif
+};
+
+#define ARRAY_SIZE_OF_CTRL		(sizeof(g_hws_ctrls)/sizeof(g_hws_ctrls[0]))
+
+static struct v4l2_queryctrl *find_ctrlByIndex(unsigned int index)
+{
+	//scan supported queryctrl table
+	if(index>=ARRAY_SIZE_OF_CTRL)
+	{
+		return NULL;
+	}
+	else
+	{
+		return &g_hws_ctrls[index];
+	}
+}
+
+static struct v4l2_queryctrl *find_ctrl(unsigned int id)
+{
+	int i;
+	//scan supported queryctrl table
+	for( i=0; i<ARRAY_SIZE_OF_CTRL; i++ )
+		if(g_hws_ctrls[i].id==id)
+			return &g_hws_ctrls[i];
+
+	return 0;
+}
+//-----------------------------
+
+static struct v4l2_query_ext_ctrl g_hws_ext_ctrls[] = {
+    {
+        .id = V4L2_CID_BRIGHTNESS,
+        .type = V4L2_CTRL_TYPE_INTEGER,
+        .name = "Brightness",
+        .minimum = MIN_VAMP_BRIGHTNESS_UNITS,
+        .maximum = MAX_VAMP_BRIGHTNESS_UNITS,
+        .step = 1,
+        .default_value = BrightnessDefault,
+        .flags = 0,
+        .elem_size = sizeof(s32),
+        .dims = {0},
+        .nr_of_dims = 0,
+    },
+    {
+        .id = V4L2_CID_CONTRAST,
+        .type = V4L2_CTRL_TYPE_INTEGER,
+        .name = "Contrast",
+        .minimum = MIN_VAMP_CONTRAST_UNITS,
+        .maximum = MAX_VAMP_CONTRAST_UNITS,
+        .step = 1,
+        .default_value = ContrastDefault,
+        .flags = 0,
+        .elem_size = sizeof(s32),
+        .dims = {0},
+        .nr_of_dims = 0,
+    },
+    {
+        .id = V4L2_CID_SATURATION,
+        .type = V4L2_CTRL_TYPE_INTEGER,
+        .name = "Saturation",
+        .minimum = MIN_VAMP_SATURATION_UNITS,
+        .maximum = MAX_VAMP_SATURATION_UNITS,
+        .step = 1,
+        .default_value = SaturationDefault,
+        .flags = 0,
+        .elem_size = sizeof(s32),
+        .dims = {0},
+        .nr_of_dims = 0,
+    },
+    {
+        .id = V4L2_CID_HUE,
+        .type = V4L2_CTRL_TYPE_INTEGER,
+        .name = "Hue",
+        .minimum = MIN_VAMP_HUE_UNITS,
+        .maximum = MAX_VAMP_HUE_UNITS,
+        .step = 1,
+        .default_value = HueDefault,
+        .flags = 0,
+        .elem_size = sizeof(s32),
+        .dims = {0},
+        .nr_of_dims = 0,
+    },
+};
+#define ARRAY_SIZE_OF_EXT_CTRL (sizeof(g_hws_ext_ctrls) / sizeof(g_hws_ext_ctrls[0]))
+static struct v4l2_query_ext_ctrl *find_ext_ctrl(unsigned int id)
+{
+    int i;
+    for (i = 0; i < ARRAY_SIZE_OF_EXT_CTRL; i++) {
+        if (g_hws_ext_ctrls[i].id == id) {
+            return &g_hws_ext_ctrls[i];
+        }
+    }
+    return NULL;
+}
+
+//
+static struct v4l2_query_ext_ctrl *find_ext_ctrlByIndex(int index)
+{
+    if (index >= 0 && index < ARRAY_SIZE_OF_EXT_CTRL) {
+        return &g_hws_ext_ctrls[index];
+    }
+    return NULL;
+}
+//-------------------------
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,13,0)
+static int hws_vidioc_g_ctrl(struct file *file, void *fh,struct v4l2_control *a)//
+{
+	struct hws_video *videodev = video_drvdata(file);
+	struct v4l2_control *ctrl = a;
+	//struct v4l2_queryctrl *found_ctrl = find_ctrl(ctrl->id);
+	int ret = -EINVAL;
+	//int bchs_select=0;
+	if(ctrl ==NULL)
+	{
+		printk( "%s(ch-%d)ctrl=NULL\n", __func__,videodev->index);
+		return ret;
+	}
+	//printk( "%s(ch-%d)\n", __func__,videodev->index);
+	switch( ctrl->id ) {
+		case V4L2_CID_BRIGHTNESS: //0x00980900
+
+		    //bchs_select = V4L2_BCHS_TYPE_BRIGHTNESS;
+		    //adv7619_get_bchs(v4l2m_context->adv7619_handle,&BCHSinfo,bchs_select);
+            ctrl->value = videodev->m_Curr_Brightness;
+            //printk("%s...brightness(%d)\n",__func__,ctrl->value);
+			ret = 0;
+			break;
+
+		case V4L2_CID_CONTRAST:
+
+			//bchs_select = V4L2_BCHS_TYPE_CONTRAST;
+		    //printk("%s...contrast(%d)\n",__func__,bchs_select);
+            ctrl->value = videodev->m_Curr_Contrast;
+			ret = 0;
+			break;
+
+		case V4L2_CID_SATURATION:
+
+			//bchs_select = V4L2_BCHS_TYPE_SATURATION;
+		    //printk("%s...saturation(%d)\n",__func__,bchs_select);
+            ctrl->value = videodev->m_Curr_Saturation;
+			ret = 0;
+			break;
+
+		case V4L2_CID_HUE:
+
+			//bchs_select = V4L2_BCHS_TYPE_HUE;
+		    //printk("%s...hue(%d)\n",__func__,bchs_select);
+            ctrl->value = videodev->m_Curr_Hue;
+			ret = 0;
+			break; //
+		default:
+		    ctrl->value =0;
+			printk("control id %d not handled\n", ctrl->id);
+		    break;
+
+	}
+	//printk("%s...ctrl->value(%d)=%x\n",__func__,bchs_select,ctrl->value);
+	return ret;
+
+}
+#else
+static int hws_v4l2_g_ext_ctrls(struct file *file, void *fh,struct v4l2_ext_controls  *cs)//
+{
+	struct hws_video *videodev = video_drvdata(file);
+    int i;
+	if(cs ==NULL)
+	{
+		printk( "%s(ch-%d)cs=NULL\n", __func__,videodev->index);
+		return -EINVAL;
+	}
+	//printk( "%s(ch-%d)-%d\n", __func__,videodev->index,cs->count);
+	return  -ERANGE;
+    for (i = 0; i < cs->count; i++) {
+        struct v4l2_ext_control *c = &cs->controls[i];
+
+        switch (c->id) {
+            case V4L2_CID_BRIGHTNESS:
+                c->value = videodev->m_Curr_Brightness;
+                break;
+            case V4L2_CID_CONTRAST:
+                c->value = videodev->m_Curr_Contrast;
+                break;
+            case V4L2_CID_SATURATION:
+                c->value = videodev->m_Curr_Saturation;
+                break;
+            case V4L2_CID_HUE:
+                c->value = videodev->m_Curr_Hue;
+                break;
+            default:
+                // 设置错误索引并返回
+                cs->error_idx = i;
+                printk("Unsupported control id: 0x%x\n", c->id);
+                return -EINVAL;
+        }
+    }
+    return 0;
+
+}
+#endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,13,0)
+static int hws_vidioc_s_ctrl(struct file *file, void *fh,struct v4l2_control *a)
+{
+	struct hws_video *videodev = video_drvdata(file);
+	struct v4l2_control *ctrl = a;
+	struct v4l2_queryctrl *found_ctrl;
+	int ret = -EINVAL;
+	if(ctrl ==NULL)
+	{
+		printk( "%s(ch-%d)ctrl=NULL\n", __func__,videodev->index);
+		return ret;
+	}
+	//printk( "%s(ch-%d ctrl->id =%X )\n", __func__,videodev->index,ctrl->id);
+	found_ctrl = find_ctrl(ctrl->id);
+	if( found_ctrl ) {
+		switch( found_ctrl->type ) {
+		case V4L2_CTRL_TYPE_INTEGER:
+			if( ctrl->value >= found_ctrl->minimum
+				|| ctrl->value <= found_ctrl->maximum ) {
+					//printk( "%s(ch-%d ctrl->value =%X )\n", __func__,videodev->index,ctrl->value);
+					switch( ctrl->id ) {
+	                case V4L2_CID_BRIGHTNESS:
+						videodev->m_Curr_Brightness = ctrl->value;
+		            break;
+	                case V4L2_CID_CONTRAST:
+						videodev->m_Curr_Contrast = ctrl->value;
+		            break;
+	                case V4L2_CID_HUE:
+						videodev->m_Curr_Hue = ctrl->value;
+		            break;
+	                case V4L2_CID_SATURATION:
+						videodev->m_Curr_Saturation = ctrl->value;
+                    break;
+
+	                default:
+		            break;
+	            }
+				//printk( "%s(Name:%s value =%X )\n", __func__,found_ctrl->name,ctrl->value);
+				ret = 0;
+			}
+			else
+			{
+				//error
+				ret = -ERANGE;
+				printk("control %s out of range\n", found_ctrl->name);
+			}
+			break;
+		default:
+		{
+			//error
+			printk("control type %d not handled\n", found_ctrl->type);
+			}
+
+		}
+	}
+	//printk( "%s(ret=%d)\n", __func__,ret);
+	return ret;
+
+}
+#else
+static int hws_v4l2_s_ext_ctrls(struct file *file, void *fh,struct v4l2_ext_controls  *cs)
+{
+	struct hws_video *videodev = video_drvdata(file);
+    int i;
+	if(cs ==NULL)
+	{
+		printk( "%s(ch-%d)cs=NULL\n", __func__,videodev->index);
+		return -EINVAL;
+	}
+	printk( "%s(ch-%d)-%d\n", __func__,videodev->index,cs->count);
+	return  -ERANGE;
+    for (i = 0; i < cs->count; i++) {
+        struct v4l2_ext_control *c = &cs->controls[i];
+        struct v4l2_query_ext_ctrl *found_ctrl;
+
+        found_ctrl = find_ext_ctrl(c->id);
+        if (!found_ctrl) {
+            cs->error_idx = i;
+            printk("Control not found: 0x%x\n", c->id);
+            return -EINVAL;
+        }
+
+        // 检查值范围
+        if (c->value < found_ctrl->minimum || c->value > found_ctrl->maximum) {
+            cs->error_idx = i;
+            printk("Value out of range for control 0x%x (%lld-%lld)\n",
+                   c->id, found_ctrl->minimum, found_ctrl->maximum);
+            return -ERANGE;
+        }
+
+        // 根据ID设置值
+        switch (c->id) {
+            case V4L2_CID_BRIGHTNESS:
+                videodev->m_Curr_Brightness = c->value;
+                break;
+            case V4L2_CID_CONTRAST:
+                videodev->m_Curr_Contrast = c->value;
+                break;
+            case V4L2_CID_HUE:
+                videodev->m_Curr_Hue = c->value;
+                break;
+            case V4L2_CID_SATURATION:
+                videodev->m_Curr_Saturation = c->value;
+                break;
+            default:
+                cs->error_idx = i;
+                return -EINVAL;
+        }
+    }
+    return 0;
+
+}
+#endif
+static void __maybe_unused mem_model_memset(void *s,int c,unsigned int n)
+{
+    memset(s,c,n);
+}
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,13,0)
+static int hws_vidioc_queryctrl(struct file *file, void *fh,struct v4l2_queryctrl *a)
+{
+	struct hws_video *videodev = video_drvdata(file);
+	struct v4l2_queryctrl *found_ctrl;
+	unsigned int id;
+	unsigned int mask_id;
+	int ret = -EINVAL;
+	//printk( "%s(ch-%d)\n", __func__,videodev->index);
+	//printk( "%s(ctrl-id=0x%X[0x%X] )\n", __func__,a->id,(a->id)&(~V4L2_CTRL_FLAG_NEXT_CTRL));
+	//-----------------------------------------------
+	id = a->id&(~V4L2_CTRL_FLAG_NEXT_CTRL);
+	mask_id =  a->id&V4L2_CTRL_FLAG_NEXT_CTRL;
+	if(mask_id == V4L2_CTRL_FLAG_NEXT_CTRL)
+	{
+		if(id ==0)
+		{
+			 videodev->queryIndex =0;
+			 found_ctrl = find_ctrlByIndex(videodev->queryIndex);
+			 *a = *found_ctrl;
+			 //a->id = a->id|V4L2_CTRL_FLAG_NEXT_CTRL;
+			 //printk("queryctrl[1] Get [%s][0x%X]\n",found_ctrl->name,a->id);
+			 ret = 0;
+		}
+		else
+		{
+				videodev->queryIndex++;
+				found_ctrl = find_ctrlByIndex(videodev->queryIndex);
+				 if(found_ctrl!= NULL)
+				 {
+					*a = *found_ctrl;
+					//a->id = a->id|V4L2_CTRL_FLAG_NEXT_CTRL;
+					 //printk("queryctrl[2] Get [%s][0x%X]\n",found_ctrl->name,a->id);
+					ret = 0;
+				 }
+				 else
+				 {
+					*a	= g_no_ctrl;
+					ret = -EINVAL;
+				 }
+
+		}
+
+
+	}
+	else
+	{
+		found_ctrl = find_ctrl(id);
+		if(NULL != found_ctrl)
+		{
+				*a = *found_ctrl;
+				 //printk("queryctrl[3] Get [%s][0x%X]\n",found_ctrl->name,a->id);
+				ret = 0;
+		}
+		else
+		{
+				*a	= g_no_ctrl;
+				ret = -EINVAL;
+		}
+
+
+	}
+	return ret;
+
+}
+#else
+static int hws_v4l2_query_ext_ctrl(struct file *file, void *fh,struct v4l2_query_ext_ctrl  *qc)
+{
+	struct hws_video *videodev = video_drvdata(file);
+    struct v4l2_query_ext_ctrl *found_ctrl;
+    unsigned int id;
+    unsigned int mask_id;
+    int ret = -EINVAL;
+	if(qc ==NULL)
+	{
+		printk( "%s(ch-%d)cs=NULL\n", __func__,videodev->index);
+		return ret;
+	}
+	pr_debug("%s(ch-%d)\n", __func__, videodev->index);
+
+    id = qc->id & (~V4L2_CTRL_FLAG_NEXT_CTRL);
+    mask_id = qc->id & V4L2_CTRL_FLAG_NEXT_CTRL;
+	pr_debug("HwsClassic query ctrl id=%u mask=%u\n", id, mask_id);
+	return ret;
+    if (mask_id == V4L2_CTRL_FLAG_NEXT_CTRL) {
+        if (id == 0) {
+            videodev->queryIndex = 0;
+            found_ctrl = find_ext_ctrlByIndex(videodev->queryIndex);
+            if (found_ctrl) {
+                memcpy(qc, found_ctrl, sizeof(*qc));
+                // 清除 NEXT_CTRL 标志
+                qc->id = found_ctrl->id;
+                ret = 0;
+            }
+        } else {
+            videodev->queryIndex++;
+            found_ctrl = find_ext_ctrlByIndex(videodev->queryIndex);
+            if (found_ctrl) {
+                memcpy(qc, found_ctrl, sizeof(*qc));
+                qc->id = found_ctrl->id;
+                ret = 0;
+            } else {
+                // 返回空控制项表示结束
+                memset(qc, 0, sizeof(*qc));
+                ret = -EINVAL;
+            }
+        }
+    } else {
+        found_ctrl = find_ext_ctrlByIndex(id);
+        if (found_ctrl) {
+            memcpy(qc, found_ctrl, sizeof(*qc));
+            ret = 0;
+        } else {
+            memset(qc, 0, sizeof(*qc));
+            ret = -EINVAL;
+        }
+    }
+    return ret;
+
+}
+#endif
+#if 0
+static int hws_vidioc_streamon(struct file *file, void *priv, enum v4l2_buf_type i)
+{
+	//struct hws_video *videodev = video_drvdata(file);
+	//printk( "%s(ch-%d)\n", __func__,videodev->index);
+	#if 0
+	StartVideoCapture(videodev->dev,videodev->index);
+	#endif
+	return(vb2_ioctl_streamon(file,priv,i));
+
+}
+static int hws_vidioc_streamoff(struct file *file, void *priv, enum v4l2_buf_type i)
+{
+	//struct hws_video *videodev = video_drvdata(file);
+	//printk( "%s(ch-%d)\n", __func__,videodev->index);
+	#if 0
+	StopVideoCapture(videodev->dev,videodev->index);
+	#endif
+	return(vb2_ioctl_streamoff(file,priv,i));
+
+}
+#endif
+static int hws_vidioc_enum_frameintervals(struct file *file, void *fh,
+                   struct v4l2_frmivalenum *fival)
+{
+	//struct hws_video *videodev = video_drvdata(file);
+	int Index;
+	int FrameRate;
+	v4l2_model_timing_t * pModeTiming;
+	Index = fival->index;
+	//printk( "%s(CH-%d) FrameIndex =%d \n", __func__,videodev->index,Index);
+	if(Index <0 ||Index >=NUM_FRAMERATE_CONTROLS)
+	{
+		return   -EINVAL;
+	}
+
+	FrameRate = v4l2_model_get_support_framerate(Index);
+	if(FrameRate == -1) return -EINVAL;
+	pModeTiming = Get_input_framesizeIndex(fival->width,fival->height);
+	if(pModeTiming == NULL) return -EINVAL;
+	#if 1
+  	fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
+	fival->discrete.numerator=1 ;
+	fival->discrete.denominator=FrameRate;
+   #else
+     fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
+    if (fival->width == 720 && fival->height == 576) {
+        /* just show  25/50 */
+        if (fival->index == 0) {
+            fival->discrete.numerator = 1;
+            fival->discrete.denominator = 25;
+            return 0;
+        } else if (fival->index == 1) {
+            fival->discrete.numerator = 1;
+            fival->discrete.denominator = 50;
+            return 0;
+        }
+        return -EINVAL;
+    } else {
+        /* ohter  30/60 */
+        if (fival->index == 0) {
+            fival->discrete.numerator = 1;
+            fival->discrete.denominator = 30;
+            return 0;
+        } else if (fival->index == 1) {
+            fival->discrete.numerator = 1;
+            fival->discrete.denominator = 60;
+            return 0;
+        }
+        return -EINVAL;
+    }
+   #endif
+
+	//printk( "%s FrameIndex=%d W=%d H=%d  FrameRate=%d \n", __func__,Index,fival->width,fival->height,FrameRate);
+    return 0;
+}
+
+/* forward declaration */
+static const struct vb2_ops hwspcie_video_multi_qops;
+#include "../../classic_queue.h"
+
+static const struct v4l2_file_operations hws_fops = {
+    .owner          = THIS_MODULE,
+    .open           = classic_open,
+    .release        = hws_release,
+    .read           = hws_read,
+    .poll           = hws_poll,
+    .unlocked_ioctl = video_ioctl2,
+    .mmap           = hws_mmap,
+};
+
+
+static const struct v4l2_ioctl_ops hws_ioctl_fops = {
+	.vidioc_querycap = hws_vidioc_querycap,
+	.vidioc_enum_fmt_vid_cap = hws_vidioc_enum_fmt_vid_cap,
+	.vidioc_g_fmt_vid_cap = hws_vidioc_g_fmt_vid_cap,
+	.vidioc_s_fmt_vid_cap = classic_s_fmt,
+	.vidioc_try_fmt_vid_cap = hws_vidioc_try_fmt_vid_cap,
+	.vidioc_reqbufs       = classic_reqbufs,
+	.vidioc_prepare_buf   = classic_prepare_buf,
+	.vidioc_create_bufs   = classic_create_bufs,
+	.vidioc_querybuf      = classic_querybuf,
+	.vidioc_expbuf = classic_expbuf,
+	.vidioc_qbuf          = classic_qbuf,
+	.vidioc_dqbuf         = classic_dqbuf,
+	.vidioc_streamon      = classic_streamon,
+	.vidioc_streamoff     = classic_streamoff,
+	.vidioc_g_std = hws_vidioc_g_std,
+	.vidioc_s_std = hws_vidioc_s_std,
+	.vidioc_enum_framesizes   	= hws_vidioc_enum_framesizes,
+	.vidioc_enum_frameintervals = hws_vidioc_enum_frameintervals,
+	#if LINUX_VERSION_CODE < KERNEL_VERSION(6,13,0)
+		.vidioc_g_ctrl	   = hws_vidioc_g_ctrl,
+		.vidioc_s_ctrl	   = hws_vidioc_s_ctrl,
+		.vidioc_queryctrl  = hws_vidioc_queryctrl,
+		.vidioc_g_parm 	   = classic_g_parm,
+		.vidioc_s_parm     = classic_s_parm,
+	#else
+		.vidioc_g_ext_ctrls =  hws_v4l2_g_ext_ctrls,
+		.vidioc_s_ext_ctrls =  hws_v4l2_s_ext_ctrls,
+		.vidioc_query_ext_ctrl =  hws_v4l2_query_ext_ctrl,
+		.vidioc_g_parm 	   = classic_g_parm,
+		.vidioc_s_parm     = classic_s_parm,
+	#endif
+
+	.vidioc_enum_input = hws_vidioc_enum_input,
+	.vidioc_g_input = hws_vidioc_g_input,
+	.vidioc_s_input = hws_vidioc_s_input,
+	//.vidioc_log_status = vidioc_log_status,
+	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
+
+};
+
+static int hws_queue_setup(struct vb2_queue *q,
+			   unsigned int *num_buffers, unsigned int *num_planes,
+			   unsigned int sizes[], struct device *alloc_devs[])
+{
+	struct hws_video *videodev = q->drv_priv;
+	struct hws_pcie_dev *pdx = videodev->dev;
+	unsigned long flags;
+	unsigned size;
+	spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
+	size = 2* videodev->current_out_width * videodev->curren_out_height; // 16bit
+	//printk( "%s(%d)->%d[%d?=%d]\n", __func__,videodev->index,videodev->fileindex,sizes[0],size);
+	//printk( "q->num_buffers = %d *num_buffers =%d \n", q->num_buffers,*num_buffers);
+	//if (tot_bufs < 2)
+	//	tot_bufs = 2;
+	//tot_bufs = hws_buffer_count(size, tot_bufs);
+	//*num_buffers = tot_bufs - q->num_buffers;
+	if (*num_planes)
+	{
+		if(sizes[0] < size)
+		{
+			spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
+			return -EINVAL;
+		}
+		else
+		{
+			spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
+			return  0;
+		}
+	}
+	//printk( "%s()  num_buffers:%x tot_bufs:%x\n", __func__,*num_buffers,tot_bufs);
+	//printk( "%s()  sizes[0]= %d size= %d\n", __func__,sizes[0],size);
+	*num_planes = 1;
+	sizes[0] = size;
+	spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
+	return 0;
+}
+
+static int hws_buffer_prepare(struct vb2_buffer *vb)
+{
+
+	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+	struct hwsvideo_buffer *buf =
+		container_of(vbuf, struct hwsvideo_buffer, vb);
+	struct hws_video *videodev = vb->vb2_queue->drv_priv;
+	struct hws_pcie_dev *pdx = videodev->dev;
+	u32 size;
+	unsigned long flags;
+	//printk( "%s(W = %d H=%d)\n", __func__,videodev->current_out_width,videodev->curren_out_height);
+	spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
+	size = 2* videodev->current_out_width * videodev->curren_out_height; // 16bit
+	if (vb2_plane_size(vb, 0) < size)
+	{
+		spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
+		return -EINVAL;
+	}
+	vb2_set_plane_payload(vb, 0, size);
+	buf->mem = vb2_plane_vaddr(vb,0);
+	spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
+	return 0;
+}
+
+static void hws_buffer_finish(struct vb2_buffer *vb)
+{
+
+	//struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+	//struct hwsvideo_buffer *buf =
+	//	container_of(vbuf, struct hwsvideo_buffer, vb);
+	//struct hws_video *videodev = vb->vb2_queue->drv_priv;
+	//printk( "%s()\n", __func__);
+	return;
+}
+
+static void hws_buffer_queue(struct vb2_buffer *vb)
+{
+	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+	struct hws_video *videodev = vb->vb2_queue->drv_priv;
+	struct hwsvideo_buffer *buf =
+		container_of(vbuf, struct hwsvideo_buffer, vb);
+	unsigned long flags;
+	struct hws_pcie_dev *pdx = videodev->dev;
+
+	//printk( "%s(%d)\n", __func__,videodev->index);
+	spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
+	list_add_tail(&buf->queue, &videodev->queue);
+	spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
+}
+
+static int hws_start_streaming(struct vb2_queue *q, unsigned int count)
+{
+	struct hws_video *videodev = q->drv_priv;
+	unsigned long flags;
+	struct hws_pcie_dev *pdx = videodev->dev;
+	//printk( "%s(%d)->%d\n", __func__,videodev->index,videodev->fileindex);
+	#if 0
+	if(videodev->fileindex >1)
+	{
+		return -EINVAL;
+	}
+	#endif
+	videodev->seqnr = 0;
+	mdelay(100);
+	//---------------
+	//if(videodev->fileindex==1)
+	//{
+		//printk( "StartVideoCapture %s(%d)->%d\n", __func__,videodev->index,videodev->fileindex);
+		StartVideoCapture(videodev->dev,videodev->index);
+		videodev->startstreamIndex++;
+		//------------------------ reset queue
+   	   //printk( "%s(%d)->%d  reset queue \n", __func__,videodev->index,videodev->fileindex);
+
+	//}
+	spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
+		while (!list_empty(&videodev->queue)) {
+			struct hwsvideo_buffer *buf = list_entry(videodev->queue.next,
+				struct hwsvideo_buffer, queue);
+			list_del(&buf->queue);
+
+			vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+		}
+	spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
+	//-----------------------
+	return 0;
+}
+
+static void hws_stop_streaming(struct vb2_queue *q)
+{
+	struct hws_video *videodev = q->drv_priv;
+	unsigned long flags;
+	struct hws_pcie_dev *pdx = videodev->dev;
+	//printk( "%s(%d)->%d\n", __func__,videodev->index,videodev->fileindex);
+
+	//if(videodev->seqnr){
+		//vb2_wait_for_all_buffers(q);
+	//	mdelay(100);
+		//printk( "%s() vb2_wait_for_all_buffers\n", __func__);
+	//}
+	#if 1
+	//-----------------------------------
+	videodev->startstreamIndex --;
+	if(videodev->startstreamIndex<0) videodev->startstreamIndex=0;
+	if(videodev->startstreamIndex == 0)
+	{
+		//printk( "StopVideoCapture %s(%d)->%d [%d]\n", __func__,videodev->index,videodev->fileindex,videodev->startstreamIndex);
+		StopVideoCapture(videodev->dev,videodev->index);
+	}
+	//------------------
+	spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
+	while (!list_empty(&videodev->queue)) {
+		struct hwsvideo_buffer *buf = list_entry(videodev->queue.next,
+			struct hwsvideo_buffer, queue);
+		list_del(&buf->queue);
+		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+	}
+	spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
+	//-----------------------------------------------------------------
+	#endif
+
+}
+
+static const struct vb2_ops hwspcie_video_qops = {
+	.queue_setup    = hws_queue_setup,
+	.buf_prepare  = hws_buffer_prepare,
+	.buf_finish = hws_buffer_finish,
+	.buf_queue    = hws_buffer_queue,
+	.start_streaming = hws_start_streaming,
+	.stop_streaming = hws_stop_streaming,
+  HWS_VB2_WAIT_OPS
+};
+
+/*
+ * B1 multi-consumer vb2 ops: q->drv_priv is struct hws_vfh_ctx
+ */
+static int hws_queue_setup_multi(struct vb2_queue *q,
+               unsigned int *num_buffers, unsigned int *num_planes,
+               unsigned int sizes[], struct device *alloc_devs[])
+{
+    struct hws_vfh_ctx *ctx = q->drv_priv;
+    struct hws_video *videodev = ctx->video;
+    struct hws_pcie_dev *pdx = videodev->dev;
+    unsigned long flags;
+    size_t size;
+    bool valid;
+
+    spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
+    valid = hws_frame_bytes(videodev->current_out_width,
+                            videodev->curren_out_height, &size);
+    spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
+    if (!valid)
+        return -EINVAL;
+
+    if (*num_planes) {
+        if (*num_planes != 1 || sizes[0] < size)
+            return -EINVAL;
+        return 0;
+    }
+
+    *num_planes = 1;
+    sizes[0] = size;
+    pr_info_ratelimited("HwsClassic ch%d: queue buffers=%u bytes=%zu\n",
+                        videodev->index, *num_buffers, size);
+    return 0;
+}
+
+static int hws_buffer_prepare_multi(struct vb2_buffer *vb)
+{
+    struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+    struct hwsvideo_buffer *buf = container_of(vbuf, struct hwsvideo_buffer, vb);
+    struct hws_vfh_ctx *ctx = vb->vb2_queue->drv_priv;
+    struct hws_video *videodev = ctx->video;
+    struct hws_pcie_dev *pdx = videodev->dev;
+    unsigned long flags;
+    size_t size;
+    bool valid;
+
+    spin_lock_irqsave(&pdx->videoslock[videodev->index], flags);
+    valid = hws_frame_bytes(videodev->current_out_width,
+                            videodev->curren_out_height, &size);
+    spin_unlock_irqrestore(&pdx->videoslock[videodev->index], flags);
+    if (!valid)
+        return -EINVAL;
+
+    if (vb2_plane_size(vb, 0) < size)
+        return -EINVAL;
+
+    vb2_set_plane_payload(vb, 0, size);
+    buf->mem = vb2_plane_vaddr(vb, 0);
+    return buf->mem ? 0 : -EFAULT;
+}
+
+static void hws_buffer_queue_multi(struct vb2_buffer *vb)
+{
+    struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+    struct hwsvideo_buffer *buf = container_of(vbuf, struct hwsvideo_buffer, vb);
+    struct hws_vfh_ctx *ctx = vb->vb2_queue->drv_priv;
+    unsigned long flags;
+
+    spin_lock_irqsave(&ctx->qlock, flags);
+    list_add_tail(&buf->queue, &ctx->buf_queue);
+    spin_unlock_irqrestore(&ctx->qlock, flags);
+}
+
+static int hws_start_streaming_multi(struct vb2_queue *q, unsigned int count)
+{
+    struct hws_vfh_ctx *ctx = q->drv_priv;
+    struct hws_video *video = ctx->video;
+    unsigned long flags;
+    int users;
+    int ret = classic_prepare_stream(ctx);
+
+    if (ret)
+        return ret;
+
+    spin_lock_irqsave(&video->dev->videoslock[video->index], flags);
+    users = atomic_inc_return(&video->engine_users);
+    if (users == 1) {
+        video->seqnr = 0;
+        StartVideoCapture(video->dev, video->index);
+    }
+    ctx->streaming = true;
+    spin_unlock_irqrestore(&video->dev->videoslock[video->index], flags);
+    classic_arm(ctx);
+    pr_info_ratelimited("HwsClassic ch%d: stream on users=%d output=%ux%u build=%s\n",
+        video->index, users, video->current_out_width,
+        video->curren_out_height, HWS_CLASSIC_VERSION);
+    return 0;
+}
+
+static void hws_stop_streaming_multi(struct vb2_queue *q)
+{
+    struct hws_vfh_ctx *ctx = q->drv_priv;
+    struct hws_video *video = ctx->video;
+    struct hwsvideo_buffer *buf;
+    unsigned long flags;
+    int users;
+
+    classic_detach(ctx);
+    /* Worker holds this lock through buffer_done. Acquiring it is the
+     * in-flight completion barrier; do not cancel_work_sync under this lock. */
+    spin_lock_irqsave(&video->dev->videoslock[video->index], flags);
+    if (ctx->streaming) {
+        ctx->streaming = false;
+        users = atomic_dec_return(&video->engine_users);
+        if (users == 0)
+            StopVideoCapture(video->dev, video->index);
+    } else {
+        users = atomic_read(&video->engine_users);
+    }
+    spin_lock(&ctx->qlock);
+    while (!list_empty(&ctx->buf_queue)) {
+        buf = list_first_entry(&ctx->buf_queue, struct hwsvideo_buffer, queue);
+        list_del(&buf->queue);
+        vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+    }
+    spin_unlock(&ctx->qlock);
+    spin_unlock_irqrestore(&video->dev->videoslock[video->index], flags);
+    pr_info_ratelimited("HwsClassic ch%d: stream off users=%d\n", video->index, users);
+}
+
+static const struct vb2_ops hwspcie_video_multi_qops = {
+    .queue_setup    = hws_queue_setup_multi,
+    .buf_prepare    = hws_buffer_prepare_multi,
+    .buf_finish     = hws_buffer_finish,
+    .buf_queue      = hws_buffer_queue_multi,
+    .start_streaming= hws_start_streaming_multi,
+    .stop_streaming = hws_stop_streaming_multi,
+    HWS_VB2_WAIT_OPS
+};
+//-----------------------------------------
+//---------------------------------------------------
+static int _deliver_samples(struct hws_audio *drv, void *aud_data, u32 aud_len)
+{
+    struct snd_pcm_substream *substream = drv->substream;
+    int elapsed = 0;
+    unsigned int frames = aud_len / (2 * drv->channels);
+    int copy_bytes = 0;
+    unsigned long flags;
+
+    if (frames == 0)
+        return 0;
+
+    if (drv->ring_wpos_byframes + frames > drv->ring_size_byframes) {
+        copy_bytes = (drv->ring_size_byframes - drv->ring_wpos_byframes) * 2 * drv->channels;
+        memcpy(substream->runtime->dma_area + drv->ring_wpos_byframes * 2 * drv->channels,
+                aud_data, copy_bytes);
+        memcpy(substream->runtime->dma_area, aud_data + copy_bytes, aud_len - copy_bytes);
+    } else {
+        memcpy(substream->runtime->dma_area + drv->ring_wpos_byframes * 2 * drv->channels,
+                aud_data, aud_len);
+    }
+
+    spin_lock_irqsave(&drv->ring_lock, flags);
+    drv->ring_wpos_byframes += frames;
+    drv->ring_wpos_byframes %= drv->ring_size_byframes;
+    /* check if a period available */
+    elapsed = (drv->period_used_byframes + frames) / drv->period_size_byframes;
+    drv->period_used_byframes += frames;
+    drv->period_used_byframes %= drv->period_size_byframes;
+    spin_unlock_irqrestore(&drv->ring_lock, flags);
+
+    if (elapsed && substream) {
+        /* snd_pcm_period_elapsed will call SNDRV_PCM_TRIGGER_STOP in somecase */
+        snd_pcm_period_elapsed(drv->substream);
+    }
+
+    return frames * 2 * drv->channels;
+}
+
+static void audio_data_process(struct work_struct *p_work)
+{
+	struct hws_audio *drv = container_of(p_work, struct hws_audio, audiowork);
+	//struct snd_pcm_substream *substream = drv->substream;
+	struct hws_pcie_dev *pdx = drv->dev;
+	int nIndex;
+	int i;
+	int delived = 0;
+	//unsigned int frames;
+	BYTE *bBuf = NULL;
+	//int copysize =0;
+	//int rev_size=0;
+	int dwAudioCh;
+	int aud_len;
+	unsigned long flags;
+	//int avail = 0;
+	dwAudioCh = drv->index;
+	if (READ_ONCE(pdx->removing) || !READ_ONCE(pdx->m_bAudioRun[dwAudioCh]))
+		return;
+	nIndex = -1;
+	//printk("audio_data_process %d\n",dwAudioCh);
+	spin_lock_irqsave(&pdx->audiolock[dwAudioCh], flags);
+	for( i = pdx->m_nRDAudioIndex[dwAudioCh];i<MAX_AUDIO_QUEUE;i++)
+	{
+		if(pdx->m_AudioInfo[dwAudioCh].pStatusInfo[i].byLock== MEM_LOCK)
+		{
+			nIndex =i;
+			bBuf = pdx->m_AudioInfo[dwAudioCh].m_pAudioBufData[i];
+			aud_len = pdx->m_AudioInfo[dwAudioCh].pStatusInfo[i].dwLength;
+			break;
+		}
+	}
+	if(nIndex == -1)
+	{
+		for( i = 0 ;i<pdx->m_nRDAudioIndex[dwAudioCh];i++)
+		{
+				if(pdx->m_AudioInfo[dwAudioCh].pStatusInfo[i].byLock== MEM_LOCK)
+				{
+						nIndex =i;
+						bBuf = pdx->m_AudioInfo[dwAudioCh].m_pAudioBufData[i];
+						aud_len = pdx->m_AudioInfo[dwAudioCh].pStatusInfo[i].dwLength;
+						break;
+				}
+
+		}
+	}
+	if((nIndex != -1)&&(bBuf))
+	{
+		//--- send data -------------
+		 delived = _deliver_samples(drv,bBuf, aud_len);
+		#if 0
+		 avail = aud_len - delived;
+		 if(avail)
+		 {
+		 	printk("Sample Rate is wrong  =%d \n",avail);
+		 }
+		#endif
+		//----------------------------------------------
+		//spin_lock_irqsave(&pdx->audiolock[dwAudioCh], flags);
+		pdx->m_AudioInfo[dwAudioCh].pStatusInfo[nIndex].byLock = MEM_UNLOCK;
+		//spin_unlock_irqrestore(&pdx->audiolock[dwAudioCh], flags);
+		nIndex ++;
+		if(nIndex >=MAX_AUDIO_QUEUE)
+		{
+			nIndex =0;
+		}
+		pdx->m_nRDAudioIndex[dwAudioCh] = nIndex;
+	}
+	spin_unlock_irqrestore(&pdx->audiolock[dwAudioCh], flags);
+
+}
+//-------------------------------
+static void FHD_To_800X600_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+   int x,y;
+   BYTE*pSrcBuf;
+//   BYTE*pDestBuf;
+   int *pSrcData;
+   int *pDestData;
+   pSrcBuf = pSrc;
+   pDestData = (int *) pOut;
+   for(y=0;y<in_h;y++)
+   {
+	  switch(y%9)
+	  {
+		case 0:
+		case 2:
+		case 4:
+		case 6:
+	    case 8:
+		{
+		  pSrcBuf = pSrc + (y*in_w*2)+(240*2);
+		  for(x=0;x<(in_w-480);)
+		  {
+			 pSrcData =(int *)pSrcBuf;
+			pDestData[0] = pSrcData[0];
+			pDestData[1] = pSrcData[2];
+			pDestData[2] = pSrcData[4];
+			pDestData[3] = pSrcData[6];
+			pDestData[4] = pSrcData[8];
+			 pSrcBuf +=18*2;
+			 pDestData +=5;
+			 x= x+18;
+		  }
+		  break;
+	  }
+	  case 1:
+	  case 3:
+	  case 5:
+	  case 7:
+	  {
+			break;
+	  }
+	  }
+
+   }
+
+}
+static void HD_To_800X600_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+   int y;
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+   //int *pSrcData;
+//   int *pDestData;
+   pSrcBuf = pSrc;
+   pDestBuf = pOut;
+   for(y=0;y<(in_h-120);y++)
+   {
+		memcpy(pDestBuf,(pSrcBuf+60*in_w*2),out_w*2);
+		pDestBuf += out_w*2;
+		pSrcBuf += in_w*2;
+   }
+
+}
+static void SD_NTSC_To_SD_PAL_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+   //int x,y;
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+   //int *pSrcData;
+   //int *pDestData;
+   DWORD dwI;
+   DWORD dwJ;
+   BYTE *pDstYUV;
+
+   pSrcBuf = pSrc;
+   pDestBuf = pOut;
+
+
+   // PAL 720X576  NTSC 720X480
+   pDstYUV =  pDestBuf;
+   for(dwI =0; dwI <48; dwI++)
+   {
+		for(dwJ=0; dwJ<out_w; dwJ++)
+		{
+				pDstYUV[0] = 0x10;
+				pDstYUV[1] = 0x80;
+				pDstYUV +=2;
+		}
+	}
+   pDestBuf += 48*in_w*2;
+   memcpy(pDestBuf,pSrcBuf,in_h*in_w*2);
+   pDestBuf +=in_h*in_w*2;
+   pDstYUV = pDestBuf;
+  for(dwI =0; dwI <48; dwI++)
+   {
+		for(dwJ=0; dwJ<out_w; dwJ++)
+		{
+				pDstYUV[0] = 0x10;
+				pDstYUV[1] = 0x80;
+				pDstYUV +=2;
+		}
+	}
+
+}
+
+static void SD_PAL_To_SD_NTSC_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+  // int x,y;
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+//   int *pSrcData;
+   //int *pDestData;
+   pSrcBuf = pSrc;
+   pDestBuf = pOut;
+   // PAL 720X576  NTSC 720X480
+   memcpy(pDestBuf,(pSrcBuf+48*in_w*2),out_h*out_w*2);
+
+}
+static void SD_NTSC_To_FHD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+   int x,y;
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+   int dwJ;
+   BYTE*pDstYUV;
+
+   pSrcBuf = pSrc;
+   pDestBuf = pOut;
+
+
+   // PAL 720X480   x*2 =1440,(y-36)*2= 1080
+
+   //--- 60 line
+   for(y=0;y<60;y++)
+   {
+		pDstYUV = pDestBuf;
+		for(dwJ=0; dwJ<out_w; dwJ++)
+		{
+				pDstYUV[0] = 0x10;
+				pDstYUV[1] = 0x80;
+				pDstYUV +=2;
+		}
+		pDestBuf +=out_w*2;
+   }
+   //---
+    for(y=0;y<(out_h-120);)
+   {
+		pDstYUV = pDestBuf;
+		for(dwJ=0; dwJ<240; dwJ++)
+		{
+				pDstYUV[0] = 0x10;
+				pDstYUV[1] = 0x80;
+				pDstYUV +=2;
+		}
+		pDestBuf +=240*2;
+		for(x=0;x<720;)
+		{
+
+				pDestBuf[0] = pSrcBuf[0];//y
+				pDestBuf[1] = pSrcBuf[1];//cb
+
+				pDestBuf[2] = pSrcBuf[0];//y
+				pDestBuf[3] = pSrcBuf[3];//cr
+
+				pDestBuf[4] = pSrcBuf[2];//y
+				pDestBuf[5] = pSrcBuf[1];//cb
+
+				pDestBuf[6] = pSrcBuf[2];//y
+				pDestBuf[7] = pSrcBuf[3];//cr
+
+				pSrcBuf +=4;
+				pDestBuf +=8;
+				x= x+2;
+		}
+		pDstYUV = pDestBuf;
+		for(dwJ=0; dwJ<240; dwJ++)
+		{
+				pDstYUV[0] = 0x10;
+				pDstYUV[1] = 0x80;
+				pDstYUV +=2;
+		}
+		pDestBuf +=240*2;
+		//------------copy line
+		memcpy(pDestBuf,pDestBuf-(out_w*2),out_w*2);
+		pDestBuf += out_w*2;
+		y = y+2;
+		//------------------
+   }
+   //-- 60 line
+   	for(y=0;y<60;y++)
+  	 {
+		pDstYUV = pDestBuf;
+		for(dwJ=0; dwJ<out_w; dwJ++)
+		{
+				pDstYUV[0] = 0x10;
+				pDstYUV[1] = 0x80;
+				pDstYUV +=2;
+		}
+		pDestBuf +=out_w*2;
+
+ 	}
+	//---
+}
+
+static void SD_PAL_To_FHD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+   int x,y;
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+   int dwJ;
+   BYTE*pDstYUV;
+      pSrcBuf = pSrc;
+   pDestBuf = pOut;
+   // PAL 720X576   x*2 =1440,(y-36)*2= 1080
+   pSrcBuf = pSrcBuf+18*in_w*2;
+   for(y=0;y<out_h;)
+   {
+		pDstYUV = pDestBuf;
+		for(dwJ=0; dwJ<240; dwJ++)
+		{
+				pDstYUV[0] = 0x10;
+				pDstYUV[1] = 0x80;
+				pDstYUV +=2;
+		}
+		pDestBuf +=240*2;
+		for(x=0;x<720;)
+		{
+
+				pDestBuf[0] = pSrcBuf[0];//y
+				pDestBuf[1] = pSrcBuf[1];//cb
+
+				pDestBuf[2] = pSrcBuf[0];//y
+				pDestBuf[3] = pSrcBuf[3];//cr
+
+				pDestBuf[4] = pSrcBuf[2];//y
+				pDestBuf[5] = pSrcBuf[1];//cb
+
+				pDestBuf[6] = pSrcBuf[2];//y
+				pDestBuf[7] = pSrcBuf[3];//cr
+
+				pSrcBuf +=4;
+				pDestBuf +=8;
+				x= x+2;
+		}
+		pDstYUV = pDestBuf;
+		for(dwJ=0; dwJ<240; dwJ++)
+		{
+				pDstYUV[0] = 0x10;
+				pDstYUV[1] = 0x80;
+				pDstYUV +=2;
+		}
+		pDestBuf +=240*2;
+		//------------copy line
+		memcpy(pDestBuf,pDestBuf-(out_w*2),out_w*2);
+		pDestBuf += out_w*2;
+		y = y+2;
+		//------------------
+   }
+
+
+}
+
+static void SD_PAL_To_HD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+  int x,y;
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+  // int dwJ;
+//   BYTE*pDstYUV;
+   pSrcBuf = pSrc;
+   pDestBuf = pOut;
+
+
+   // PAL 720X576   640X360-> 1280*720
+   pSrcBuf = pSrcBuf+108*in_w*2;
+    for(y=0;y<out_h;)
+   {
+		pSrcBuf += 40*2;
+		for(x=0;x<640;)
+		{
+
+				pDestBuf[0] = pSrcBuf[0];//y
+				pDestBuf[1] = pSrcBuf[1];//cb
+
+				pDestBuf[2] = pSrcBuf[0];//y
+				pDestBuf[3] = pSrcBuf[3];//cr
+
+				pDestBuf[4] = pSrcBuf[2];//y
+				pDestBuf[5] = pSrcBuf[1];//cb
+
+				pDestBuf[6] = pSrcBuf[2];//y
+				pDestBuf[7] = pSrcBuf[3];//cr
+
+				pSrcBuf +=4;
+				pDestBuf +=8;
+				x= x+2;
+		}
+		pSrcBuf += 40*2;
+		//------------copy line
+		memcpy(pDestBuf,pDestBuf-(out_w*2),out_w*2);
+		pDestBuf += out_w*2;
+		y= y+2;
+		//------------------
+   }
+
+
+}
+static void V1280X1024_To_FHD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+
+		BYTE*pSrcBuf;
+		BYTE*pDestBuf;
+		pSrcBuf = pSrc;
+		pDestBuf = pOut;
+		pSrcBuf = pSrcBuf+152*in_w*2;
+		HD_To_FHD_Scaler(pSrcBuf,pDestBuf,1280,720,out_w,out_h);
+}
+static void V1280X1024_To_HD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+		BYTE*pSrcBuf;
+		BYTE*pDestBuf;
+		pSrcBuf = pSrc;
+		pDestBuf = pOut;
+		pSrcBuf = pSrcBuf+152*in_w*2;
+		memcpy(pDestBuf,pSrcBuf,out_h*out_w*2);
+
+}
+static void V1280X1024_To_800X600_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+		BYTE*pSrcBuf;
+		BYTE*pDestBuf;
+		pSrcBuf = pSrc;
+		pDestBuf = pOut;
+		pSrcBuf = pSrcBuf+152*in_w*2;
+		HD_To_800X600_Scaler(pSrcBuf,pDestBuf,1280,720,out_w,out_h);
+
+
+}
+
+static void SD_NTSC_To_HD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+   int x,y;
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+   pSrcBuf = pSrc;
+   pDestBuf = pOut;
+//   int dwJ;
+   //BYTE*pDstYUV;
+   // PAL 720X480   640X360-> 1280*720
+   pSrcBuf = pSrcBuf+60*in_w*2;
+    for(y=0;y<out_h;)
+   {
+		pSrcBuf += 40*2;
+		for(x=0;x<640;)
+		{
+
+				pDestBuf[0] = pSrcBuf[0];//y
+				pDestBuf[1] = pSrcBuf[1];//cb
+
+				pDestBuf[2] = pSrcBuf[0];//y
+				pDestBuf[3] = pSrcBuf[3];//cr
+
+				pDestBuf[4] = pSrcBuf[2];//y
+				pDestBuf[5] = pSrcBuf[1];//cb
+
+				pDestBuf[6] = pSrcBuf[2];//y
+				pDestBuf[7] = pSrcBuf[3];//cr
+
+				pSrcBuf +=4;
+				pDestBuf +=8;
+				x= x+2;
+		}
+		pSrcBuf += 40*2;
+		//------------copy line
+		memcpy(pDestBuf,pDestBuf-(out_w*2),out_w*2);
+		pDestBuf += out_w*2;
+		y= y+2;
+		//------------------
+   }
+
+
+}
+
+static void FHD_To_HD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+
+{
+   int x,y;
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+   int *pSrcData;
+   int *pDestData;
+   pSrcBuf = pSrc;
+   pDestData = (int *) pOut;
+   for(y=0;y<in_h;y++)
+   {
+	  if(y%3 != 2)
+	  {
+		  for(x=0;x<in_w;)
+		  {
+			pSrcData =(int *)pSrcBuf;
+			*pDestData = *pSrcData;
+			 if(x%2==1)
+			 {
+				pDestBuf =(BYTE *)pDestData;
+				pDestBuf[1] = pSrcBuf[3];
+				pDestBuf [3] = pSrcBuf[1];
+			 }
+			pDestData +=1;
+			pSrcBuf +=6;
+			x= x+3;
+		  }
+	  }
+	  else
+	  {
+		pSrcBuf += in_w*2;
+	  }
+
+   }
+
+}
+static void HD_To_FHD_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+
+	   	 int x,y;
+		 BYTE*pSrcBuf;
+		 //BYTE*pDestBuf;
+		 DWORD *pSrcData;
+		 DWORD *pDestData;
+		 int    out_w_size;
+		 //BYTE*pSrcTmp;
+		 BYTE*pDestTmp;
+		 out_w_size = out_w*2;
+		 pDestData = (DWORD *) pOut;
+		 pSrcData = (DWORD *) pSrc;
+		 for(y=0;y<out_h;y++)
+		 {
+
+				if((y%3)==2)
+				{
+					pSrcBuf = (BYTE*)pDestData;
+					memcpy(pSrcBuf,(BYTE*)(pSrcBuf-out_w_size),out_w_size);
+					pDestData += out_w_size/4;
+				}
+				else
+				{
+
+					for(x=0;x<out_w;)
+					{
+						*pDestData = *pSrcData;
+						 pDestData ++;
+						 pSrcData++;
+
+						*pDestData = *pSrcData;
+						 pDestTmp =(BYTE*)pDestData;
+						 pDestTmp[2] = pDestTmp[0];
+						 pDestData ++;
+
+						*pDestData = *pSrcData;
+						 pDestTmp =(BYTE*)pDestData;
+						 pDestTmp[0] = pDestTmp[2];
+						 pSrcData++;
+						 pDestData++;
+						 x= x+6;
+					}
+
+				}
+
+
+		 }
+
+
+}
+static void FHD_To_SD_NTSC_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+   int x,y;
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+   BYTE *pSrcData;
+//   BYTE *pDestData;
+   pSrcBuf = pSrc;
+   pDestBuf = pOut;
+   //-- 1920X1080 0->720X480
+   pSrcBuf = pSrcBuf + 60*in_w*2;
+   for(y=0;y<out_h;)
+   {
+		pSrcData = pSrcBuf + 240*2;
+		for(x =0;x<720;)
+		{
+			pDestBuf[0] = pSrcData[0];//y
+			pDestBuf[1] = pSrcData[1];//cb
+
+			pDestBuf[2] = pSrcData[4];//y
+			pDestBuf[3] = pSrcData[3];//cr
+
+			x = x+ 2;
+			pSrcData +=8;
+			pDestBuf +=4;
+		}
+		pSrcBuf += in_w*4;
+		y= y+1;
+   }
+
+}
+static void FHD_To_SD_PAL_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+   int x,y;
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+   BYTE *pSrcData;
+   BYTE*pDstYUV;
+//   BYTE *pDestData;
+   int dwJ;
+   pSrcBuf = pSrc;
+   pDestBuf = pOut;
+
+   //-- 1920X1080 0->720X576
+   //-------------------
+   pDstYUV = pDestBuf;
+   for(dwJ=0; dwJ<18*out_w; dwJ++)
+	{
+			pDstYUV[0] = 0x10;
+			pDstYUV[1] = 0x80;
+			pDstYUV +=2;
+	}
+   //------------------
+   pDestBuf += 18*out_w*2;
+    for(y=0;y<540;)
+   {
+		pSrcData = pSrcBuf + 240*2;
+		for(x =0;x<720;)
+		{
+			pDestBuf[0] = pSrcData[0];//y
+			pDestBuf[1] = pSrcData[1];//cb
+
+			pDestBuf[2] = pSrcData[4];//y
+			pDestBuf[3] = pSrcData[3];//cr
+
+			x = x+ 2;
+			pSrcData +=8;
+			pDestBuf +=4;
+		}
+		pSrcBuf += in_w*4;
+		y= y+1;
+   }
+   //------------
+    pDstYUV = pDestBuf;
+   for(dwJ=0; dwJ<18*out_w; dwJ++)
+	{
+			pDstYUV[0] = 0x10;
+			pDstYUV[1] = 0x80;
+			pDstYUV +=2;
+	}
+   //------------
+}
+
+static void HD_To_SD_NTSC_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+   int y;
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+   //int *pSrcData;
+  // int *pDestData;
+   pSrcBuf = pSrc;
+   pDestBuf = pOut;
+   //-- 1280X720 ->720X480
+   pSrcBuf = pSrcBuf + 120*in_w*2;
+   for(y=0;y<out_h;)
+   {
+		memcpy(pDestBuf,pSrcBuf+280*2,out_w*2);
+		pSrcBuf += in_w*2;
+		pDestBuf += out_w*2;
+		y= y+1;
+   }
+
+}
+static void HD_To_SD_PAL_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+   int y;
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+   //int dwJ;
+   pSrcBuf = pSrc;
+   pDestBuf = pOut;
+   //BYTE*pDstYUV;
+   //-- 1920X1080 0->720X576
+   pSrcBuf = pSrcBuf + 72*in_w*2;
+   for(y=0;y<out_h;)
+   {
+		memcpy(pDestBuf,pSrcBuf+280*2,out_w*2);
+		pSrcBuf += in_w*2;
+		pDestBuf += out_w*2;
+		y= y+1;
+   }
+}
+static void V1280X1024_NTSC_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+   int y;
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+   pSrcBuf = pSrc;
+   pDestBuf = pOut;
+//   BYTE*pDstYUV;
+   //-- 1280X1024 0->720X480
+   pSrcBuf = pSrcBuf + 272*in_w*2;
+   for(y=0;y<out_h;)
+   {
+		memcpy(pDestBuf,pSrcBuf+280*2,out_w*2);
+		pSrcBuf += in_w*2;
+		pDestBuf += out_w*2;
+		y= y+1;
+   }
+}
+
+static void V1280X1024_PAL_Scaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+   int y;
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+   pSrcBuf = pSrc;
+   pDestBuf = pOut;
+//   BYTE*pDstYUV;
+   //-- 1280x1024 0->720X576
+   pSrcBuf = pSrcBuf + 224*in_w*2;
+   for(y=0;y<out_h;)
+   {
+		memcpy(pDestBuf,pSrcBuf+280*2,out_w*2);
+		pSrcBuf += in_w*2;
+		pDestBuf += out_w*2;
+		y= y+1;
+   }
+}
+static int VideoRotate90deg(BYTE *pSrc, BYTE *pOut, int in_w, int in_h, int out_w, int out_h, size_t src_capacity, size_t dst_capacity)
+
+{
+	int x,y;
+	BYTE*pSrcBuf;
+	BYTE*pDestBuf;
+	BYTE *pSrcData;
+	BYTE *pDestData;
+    size_t src_bytes, dst_bytes;
+    if (!pSrc || !pOut || in_w != out_h || in_h != out_w ||
+        !hws_frame_bytes(in_w, in_h, &src_bytes) ||
+        !hws_frame_bytes(out_w, out_h, &dst_bytes) ||
+        src_capacity < src_bytes || dst_capacity < dst_bytes)
+        return -EINVAL;
+	pSrcBuf = pSrc;
+	pDestBuf = pOut;
+	//DbgPrint("[MV]VideoRotate90deg %dX%d->%dX%d\n",in_w,in_h,out_w,out_h);
+	for(y=0;y<in_h;y++)
+   {
+		pSrcData = pSrcBuf;
+		pDestData = pDestBuf;
+		for(x=0;x<in_w/2;x++)
+		{
+			if((y%2) ==0)
+			{
+				pDestData[0]= pSrcData[0];
+				pDestData[1]= pSrcData[1];
+				pDestData[out_w*2+0]= pSrcData[2];
+				pDestData[out_w*2+1]= pSrcData[1];
+			}
+			else
+			{
+				pDestData[0]= pSrcData[0];
+				pDestData[1]= pSrcData[3];
+				pDestData[out_w*2+0]= pSrcData[2];
+				pDestData[out_w*2+1]= pSrcData[3];
+			}
+			pDestData +=out_w*4;
+			pSrcData +=4;
+
+		}
+		pSrcBuf += in_w*2;
+		pDestBuf += 2;
+
+   }
+
+
+    return 0;
+}
+
+static void All_VideoScaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+   BYTE*pSrcBuf;
+   BYTE*pDestBuf;
+   BYTE *pDstYUV;
+   int  missX=0;
+   int  missY=0;
+   int  dumyX=0;
+   int  dumyY=0;
+   int dwJ;
+   int  y;
+   pSrcBuf = pSrc;
+   pDestBuf = pOut;
+   if(in_w>out_w)
+   {
+		missX = (in_w-out_w)/2;
+   }
+   else
+   {
+   		dumyX = (out_w- in_w)/2;
+
+   }
+   if(in_h>out_h)
+   {
+		missY = (in_h-out_h)/2;
+   }
+   else
+   	{
+		dumyY = (out_h - in_h)/2;
+   }
+   if(dumyY>0)
+   {
+    pDstYUV = pDestBuf;
+	for(dwJ=0; dwJ<(dumyY*out_w); dwJ++)
+	{
+			pDstYUV[0] = 0x10;
+			pDstYUV[1] = 0x80;
+			pDstYUV +=2;
+	}
+	pDestBuf = pDestBuf+dumyY*out_w*2;
+   }
+   if(missY>0)
+   {
+	  pSrcBuf += missY*in_w*2;
+   }
+   //----------
+
+   for(y=0;y<(out_h-(dumyY*2));y++)
+   {
+   		if(dumyX>0)
+   		{
+   			pDstYUV = pDestBuf;
+			for(dwJ=0; dwJ<dumyX; dwJ++)
+			{
+				pDstYUV[0] = 0x10;
+				pDstYUV[1] = 0x80;
+				pDstYUV +=2;
+			}
+			pDestBuf += dumyX*2;
+		}
+		memcpy(pDestBuf,pSrcBuf+missX*2,(out_w-(dumyX*2))*2);
+		pSrcBuf += in_w*2;
+		pDestBuf += (out_w-(dumyX*2))*2;
+		if(dumyX>0)
+   		{
+			pDstYUV = pDestBuf;
+			for(dwJ=0; dwJ<dumyX; dwJ++)
+			{
+				pDstYUV[0] = 0x10;
+				pDstYUV[1] = 0x80;
+				pDstYUV +=2;
+			}
+			pDestBuf += dumyX*2;
+		}
+   }
+   if(dumyY>0)
+  {
+  	pDstYUV = pDestBuf;
+	for(dwJ=0; dwJ<(dumyY*out_w); dwJ++)
+	{
+			pDstYUV[0] = 0x10;
+			pDstYUV[1] = 0x80;
+			pDstYUV +=2;
+	}
+
+  }
+
+}
+
+static void VideoScaler(BYTE *pSrc,BYTE *pOut,int in_w,int in_h,int out_w,int out_h)
+{
+	if((in_w == 1920)&&(in_h==1080)&&(out_w==1280)&&(out_h==720))
+	{
+		FHD_To_HD_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 1920)&&(in_h==1080)&&(out_w==800)&&(out_h==600))
+	{
+		FHD_To_800X600_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 1280)&&(in_h==720)&&(out_w==1920)&&(out_h==1080))
+	{
+		HD_To_FHD_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 1280)&&(in_h==720)&&(out_w==800)&&(out_h==600))
+	{
+		HD_To_800X600_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 720)&&(in_h==576)&&(out_w==720)&&(out_h==480))
+	{
+		SD_PAL_To_SD_NTSC_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 720)&&(in_h==480)&&(out_w==720)&&(out_h==576))
+	{
+		SD_NTSC_To_SD_PAL_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 720)&&(in_h==576)&&(out_w==1920)&&(out_h==1080))
+	{
+		SD_PAL_To_FHD_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 720)&&(in_h==480)&&(out_w==1920)&&(out_h==1080))
+	{
+		SD_NTSC_To_FHD_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 720)&&(in_h==576)&&(out_w==1280)&&(out_h==720))
+	{
+		SD_PAL_To_HD_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 720)&&(in_h==480)&&(out_w==1280)&&(out_h==720))
+	{
+		SD_NTSC_To_HD_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 1280)&&(in_h==1024)&&(out_w==1920)&&(out_h==1080))
+	{
+		V1280X1024_To_FHD_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 1280)&&(in_h==1024)&&(out_w==1280)&&(out_h==720))
+	{
+		V1280X1024_To_HD_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 1280)&&(in_h==1024)&&(out_w==800)&&(out_h==600))
+	{
+		V1280X1024_To_800X600_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 1920)&&(in_h==1080)&&(out_w==720)&&(out_h==480))
+	{
+		FHD_To_SD_NTSC_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 1920)&&(in_h==1080)&&(out_w==720)&&(out_h==576))
+	{
+		FHD_To_SD_PAL_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 1280)&&(in_h==720)&&(out_w==720)&&(out_h==480))
+	{
+		HD_To_SD_NTSC_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 1280)&&(in_h==720)&&(out_w==720)&&(out_h==576))
+	{
+		HD_To_SD_PAL_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 1280)&&(in_h==1024)&&(out_w==720)&&(out_h==480))
+	{
+		V1280X1024_NTSC_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else if((in_w == 1280)&&(in_h==1024)&&(out_w==720)&&(out_h==576))
+	{
+		V1280X1024_PAL_Scaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+	else
+	{
+		All_VideoScaler(pSrc,pOut,in_w,in_h,out_w,out_h);
+	}
+}
+static void FillNV12ToYUY2(BYTE *pSrc,BYTE *pOut, int nw,int nh,int interlace)
+{
+	BYTE *pVideoMem = pOut ;// g_pD1TempBuffer;
+	//DWORD dwDstPitch = nw;
+	DWORD dwSrcPitch;
+	DWORD dwPacket;
+	BYTE *pSrc1;
+	BYTE *pDstYUV = (BYTE *)pVideoMem;
+	BYTE *pNextLineSrc1;
+	DWORD dwJ;
+	BYTE bLineSel=0;
+	BOOL bUVSel;
+	DWORD dwI;
+	dwSrcPitch = nw*12/8;
+	dwPacket = dwSrcPitch/24;
+
+	pSrc1  = (BYTE *)pSrc;
+	pDstYUV = (BYTE *)pVideoMem;
+
+	if(interlace ==0)
+	{
+		for(dwI=0; dwI <nh; dwI++)
+		{
+			switch(bLineSel)
+			{
+			  case 0:
+			  {
+			  	bUVSel =0;
+				pNextLineSrc1 = (BYTE *)pSrc1+dwSrcPitch+nw; //  line2
+			  	for( dwJ=0; dwJ<dwPacket; dwJ++)
+				{
+
+					//-----------y0 ~y3
+					pDstYUV[0] = pSrc1[0];
+					pDstYUV[2] = pSrc1[1];
+					pDstYUV[4] = pSrc1[2];
+					pDstYUV[6] = pSrc1[3];
+					//y4~y7
+					pDstYUV[8]  =  pSrc1[8];
+					pDstYUV[10] =  pSrc1[9];
+					pDstYUV[12] =  pSrc1[10];
+					pDstYUV[14] =  pSrc1[11];
+					//----y8~y11
+					pDstYUV[16]= pSrc1[12];
+					pDstYUV[18]= pSrc1[13];
+					pDstYUV[20] = pSrc1[14];
+					pDstYUV[22] = pSrc1[15];
+					//y12~y15
+					pDstYUV[24] =  pSrc1[20];
+					pDstYUV[26] =  pSrc1[21];
+					pDstYUV[28] =  pSrc1[22];
+					pDstYUV[30] =  pSrc1[23];
+
+					if(bUVSel)
+					{
+						pDstYUV[3] =pSrc1[4];
+						pDstYUV[7] =pSrc1[5];
+						pDstYUV[11] =pSrc1[6];
+						pDstYUV[15] =pSrc1[7];
+
+						pDstYUV[19] =pSrc1[16];
+						pDstYUV[23] =pSrc1[17];
+						pDstYUV[27] =pSrc1[18];
+						pDstYUV[31] =pSrc1[19];
+
+
+						pDstYUV[1] =pNextLineSrc1[4];
+						pDstYUV[5] =pNextLineSrc1[5];
+						pDstYUV[9] =pNextLineSrc1[6];
+						pDstYUV[13] =pNextLineSrc1[7];
+
+						pDstYUV[17] =pNextLineSrc1[16];
+						pDstYUV[21] =pNextLineSrc1[17];
+						pDstYUV[25] =pNextLineSrc1[18];
+						pDstYUV[29] =pNextLineSrc1[19];
+
+					}
+					else
+					{
+
+						pDstYUV[3]  = pNextLineSrc1[4];
+						pDstYUV[7]  = pNextLineSrc1[5];
+						pDstYUV[11]  = pNextLineSrc1[6];
+						pDstYUV[15] = pNextLineSrc1[7];
+
+						pDstYUV[19]  = pNextLineSrc1[16];
+						pDstYUV[23]  = pNextLineSrc1[17];
+						pDstYUV[27]  = pNextLineSrc1[18];
+						pDstYUV[31] =  pNextLineSrc1[19];
+
+
+						pDstYUV[1] =pSrc1[4];
+						pDstYUV[5] =pSrc1[5];
+						pDstYUV[9] =pSrc1[6];
+						pDstYUV[13] =pSrc1[7];
+
+						pDstYUV[17] =pSrc1[16];
+						pDstYUV[21] =pSrc1[17];
+						pDstYUV[25] =pSrc1[18];
+						pDstYUV[29] =pSrc1[19];
+
+					}
+						pSrc1+=24;
+						pNextLineSrc1 +=24;
+						pDstYUV+=32;
+			  	}
+			    break;
+			  }
+			  case 1:
+			  {
+			 	 memcpy(pDstYUV,pDstYUV-(nw*2),nw*2); // copy up line
+			 	 //-----modify the curr line
+			 	 for( dwJ=0; dwJ<nw; dwJ++)
+				{
+					pDstYUV[0] = pSrc1[0];
+					pDstYUV +=2;
+					pSrc1 ++;
+			 	}
+
+			    break;
+			  }
+			  case 2:
+			  {
+			    memcpy(pDstYUV,pDstYUV-(nw*2),nw*2); // copy up line
+			 	 //-----modify the curr line
+			 	 for( dwJ=0; dwJ<dwPacket; dwJ++)
+				{
+					//-----------y0 ~y3
+					pDstYUV[0] = pSrc1[0];
+					pDstYUV[2] = pSrc1[1];
+					pDstYUV[4] = pSrc1[2];
+					pDstYUV[6] = pSrc1[3];
+					//y4~y7
+					pDstYUV[8]  =  pSrc1[8];
+					pDstYUV[10] =  pSrc1[9];
+					pDstYUV[12] =  pSrc1[10];
+					pDstYUV[14] =  pSrc1[11];
+					//----y8~y11
+					pDstYUV[16]= pSrc1[12];
+					pDstYUV[18]= pSrc1[13];
+					pDstYUV[20] = pSrc1[14];
+					pDstYUV[22] = pSrc1[15];
+					//y12~y15
+					pDstYUV[24] =  pSrc1[20];
+					pDstYUV[26] =  pSrc1[21];
+					pDstYUV[28] =  pSrc1[22];
+					pDstYUV[30] =  pSrc1[23];
+					pDstYUV+=32;
+					pSrc1+=24;
+			 	}
+			    break;
+			  }
+			  case 3:
+			  {
+			   	memcpy(pDstYUV,pDstYUV-(nw*2),nw*2); // copy up line
+			 	 //-----modify the curr line
+			 	 for( dwJ=0; dwJ<nw; dwJ++)
+				{
+					pDstYUV[0] = pSrc1[0];
+					pDstYUV +=2;
+					pSrc1 ++;
+			 	}
+			    break;
+			  }
+
+			}
+			bLineSel ++;
+			if(bLineSel>=4)
+			{
+				bLineSel =0;
+			}
+		}
+	}
+	else
+	{
+		//DbgPrint("nh");
+		nh= nh/2;
+		for( dwI=0; dwI <nh; dwI++)
+		{
+			switch(bLineSel)
+			{
+			  case 0:
+			  {
+			  	bUVSel =0;
+				pNextLineSrc1 = (BYTE *)pSrc1+dwSrcPitch+nw; //  line2
+			  	for( dwJ=0; dwJ<dwPacket; dwJ++)
+				{
+
+					//-----------y0 ~y3
+					pDstYUV[0] = pSrc1[0];
+					pDstYUV[2] = pSrc1[1];
+					pDstYUV[4] = pSrc1[2];
+					pDstYUV[6] = pSrc1[3];
+					//y4~y7
+					pDstYUV[8]  =  pSrc1[8];
+					pDstYUV[10] =  pSrc1[9];
+					pDstYUV[12] =  pSrc1[10];
+					pDstYUV[14] =  pSrc1[11];
+					//----y8~y11
+					pDstYUV[16]= pSrc1[12];
+					pDstYUV[18]= pSrc1[13];
+					pDstYUV[20] = pSrc1[14];
+					pDstYUV[22] = pSrc1[15];
+					//y12~y15
+					pDstYUV[24] =  pSrc1[20];
+					pDstYUV[26] =  pSrc1[21];
+					pDstYUV[28] =  pSrc1[22];
+					pDstYUV[30] =  pSrc1[23];
+
+					if(bUVSel)
+					{
+						pDstYUV[3] =pSrc1[4];
+						pDstYUV[7] =pSrc1[5];
+						pDstYUV[11] =pSrc1[6];
+						pDstYUV[15] =pSrc1[7];
+
+						pDstYUV[19] =pSrc1[16];
+						pDstYUV[23] =pSrc1[17];
+						pDstYUV[27] =pSrc1[18];
+						pDstYUV[31] =pSrc1[19];
+
+
+						pDstYUV[1] =pNextLineSrc1[4];
+						pDstYUV[5] =pNextLineSrc1[5];
+						pDstYUV[9] =pNextLineSrc1[6];
+						pDstYUV[13] =pNextLineSrc1[7];
+
+						pDstYUV[17] =pNextLineSrc1[16];
+						pDstYUV[21] =pNextLineSrc1[17];
+						pDstYUV[25] =pNextLineSrc1[18];
+						pDstYUV[29] =pNextLineSrc1[19];
+
+					}
+					else
+					{
+
+						pDstYUV[3]  = pNextLineSrc1[4];
+						pDstYUV[7]  = pNextLineSrc1[5];
+						pDstYUV[11]  = pNextLineSrc1[6];
+						pDstYUV[15] = pNextLineSrc1[7];
+
+						pDstYUV[19]  = pNextLineSrc1[16];
+						pDstYUV[23]  = pNextLineSrc1[17];
+						pDstYUV[27]  = pNextLineSrc1[18];
+						pDstYUV[31] =  pNextLineSrc1[19];
+
+
+						pDstYUV[1] =pSrc1[4];
+						pDstYUV[5] =pSrc1[5];
+						pDstYUV[9] =pSrc1[6];
+						pDstYUV[13] =pSrc1[7];
+
+						pDstYUV[17] =pSrc1[16];
+						pDstYUV[21] =pSrc1[17];
+						pDstYUV[25] =pSrc1[18];
+						pDstYUV[29] =pSrc1[19];
+
+					}
+						pSrc1+=24;
+						pNextLineSrc1 +=24;
+						pDstYUV+=32;
+			  	}
+				memcpy(pDstYUV,pDstYUV-(nw*2),nw*2); // copy up line
+				pDstYUV = pDstYUV+ nw*2;
+			    break;
+			  }
+			  case 1:
+			  {
+			 	 memcpy(pDstYUV,pDstYUV-(nw*2),nw*2); // copy up line
+			 	 //-----modify the curr line
+			 	 for( dwJ=0; dwJ<nw; dwJ++)
+				{
+					pDstYUV[0] = pSrc1[0];
+					pDstYUV +=2;
+					pSrc1 ++;
+			 	}
+			  	memcpy(pDstYUV,pDstYUV-(nw*2),nw*2); // copy up line
+				pDstYUV = pDstYUV+ nw*2;
+			    break;
+			  }
+			  case 2:
+			  {
+			    memcpy(pDstYUV,pDstYUV-(nw*2),nw*2); // copy up line
+			 	 //-----modify the curr line
+			 	 for( dwJ=0; dwJ<dwPacket; dwJ++)
+				{
+					//-----------y0 ~y3
+					pDstYUV[0] = pSrc1[0];
+					pDstYUV[2] = pSrc1[1];
+					pDstYUV[4] = pSrc1[2];
+					pDstYUV[6] = pSrc1[3];
+					//y4~y7
+					pDstYUV[8]  =  pSrc1[8];
+					pDstYUV[10] =  pSrc1[9];
+					pDstYUV[12] =  pSrc1[10];
+					pDstYUV[14] =  pSrc1[11];
+					//----y8~y11
+					pDstYUV[16]= pSrc1[12];
+					pDstYUV[18]= pSrc1[13];
+					pDstYUV[20] = pSrc1[14];
+					pDstYUV[22] = pSrc1[15];
+					//y12~y15
+					pDstYUV[24] =  pSrc1[20];
+					pDstYUV[26] =  pSrc1[21];
+					pDstYUV[28] =  pSrc1[22];
+					pDstYUV[30] =  pSrc1[23];
+					pDstYUV+=32;
+					pSrc1+=24;
+			 	}
+				memcpy(pDstYUV,pDstYUV-(nw*2),nw*2); // copy up line
+				pDstYUV = pDstYUV+ nw*2;
+			    break;
+			  }
+			  case 3:
+			  {
+			   	memcpy(pDstYUV,pDstYUV-(nw*2),nw*2); // copy up line
+			 	 //-----modify the curr line
+			 	 for( dwJ=0; dwJ<nw; dwJ++)
+				{
+					pDstYUV[0] = pSrc1[0];
+					pDstYUV +=2;
+					pSrc1 ++;
+			 	}
+				memcpy(pDstYUV,pDstYUV-(nw*2),nw*2); // copy up line
+				pDstYUV = pDstYUV+ nw*2;
+			    break;
+			  }
+
+			}
+			bLineSel ++;
+			if(bLineSel>=4)
+			{
+				bLineSel =0;
+			}
+		}
+	}
+}
+//-----------
+static int SetDeInterlace(BYTE *pSrc, BYTE *pOut, int nw, int nh, int interlace, size_t src_capacity, size_t dst_capacity)
+{
+	int dwSrcPitch = nw*2;
+	int h;
+    size_t bytes, src_bytes;
+    if (!pSrc || !pOut || (interlace != 0 && interlace != 1) ||
+        !hws_frame_bytes(nw, nh, &bytes))
+        return -EINVAL;
+    src_bytes = interlace ? bytes / 2 : bytes;
+    if (src_capacity < src_bytes || dst_capacity < bytes)
+        return -EINVAL;
+	//DbgPrint("[MV]SetDeInterlace W=%d H=%d interlace=%d \n",nw,nh,interlace);
+	if(interlace==0)
+	{
+		memcpy(pOut,pSrc,nw*nh*2);
+	}
+	else
+	{
+        /* nh is full-frame height, including 480i/576i. */
+        nh /= 2;
+		for( h=0; h <nh; h++)
+		{
+			memcpy(pOut,pSrc,dwSrcPitch);
+			pOut += dwSrcPitch;
+			memcpy(pOut,pSrc,dwSrcPitch);
+			pSrc += dwSrcPitch;
+			pOut += dwSrcPitch;
+		}
+	}
+
+    return 0;
+}
+//----------------------------------------------------------------
+static void FillYUU2(BYTE *pSrc,BYTE *pOut, int nw,int nh,int interlace)
+{
+	BYTE *pVideoMem = pOut ;// g_pD1TempBuffer;
+//	DWORD dwDstPitch = nw;
+	DWORD dwSrcPitch;
+	DWORD dwI,dwJ;
+	DWORD dwPacket;
+	BYTE *pSrc1  = (BYTE *)pSrc;
+	BYTE *pDstYUV = (BYTE *)pVideoMem;
+	BYTE *pNextLineSrc1;
+	BOOL bUVSel;
+
+	dwSrcPitch = nw*12/8;
+    dwPacket = dwSrcPitch/24;
+	pNextLineSrc1 = (BYTE *)pSrc1+dwSrcPitch;
+	if(interlace ==0)
+	{
+		for( dwI=0; dwI <nh; dwI++)
+		{
+			bUVSel = (dwI&0x1);
+			for( dwJ=0; dwJ<dwPacket; dwJ++)
+			{
+					//-----------y0 ~y3
+					pDstYUV[0] = pSrc1[0];
+					pDstYUV[2] = pSrc1[1];
+					pDstYUV[4] = pSrc1[2];
+					pDstYUV[6] = pSrc1[3];
+					//y4~y7
+					pDstYUV[8]  =  pSrc1[8];
+					pDstYUV[10] =  pSrc1[9];
+					pDstYUV[12] =  pSrc1[10];
+					pDstYUV[14] =  pSrc1[11];
+					//----y8~y11
+					pDstYUV[16]= pSrc1[12];
+					pDstYUV[18]= pSrc1[13];
+					pDstYUV[20] = pSrc1[14];
+					pDstYUV[22] = pSrc1[15];
+					//y12~y15
+					pDstYUV[24] =  pSrc1[20];
+					pDstYUV[26] =  pSrc1[21];
+					pDstYUV[28] =  pSrc1[22];
+					pDstYUV[30] =  pSrc1[23];
+
+					if(bUVSel)
+					{
+						pDstYUV[3] =pSrc1[4];
+						pDstYUV[7] =pSrc1[5];
+						pDstYUV[11] =pSrc1[6];
+						pDstYUV[15] =pSrc1[7];
+
+						pDstYUV[19] =pSrc1[16];
+						pDstYUV[23] =pSrc1[17];
+						pDstYUV[27] =pSrc1[18];
+						pDstYUV[31] =pSrc1[19];
+
+
+						pDstYUV[1] =pNextLineSrc1[4];
+						pDstYUV[5] =pNextLineSrc1[5];
+						pDstYUV[9] =pNextLineSrc1[6];
+						pDstYUV[13] =pNextLineSrc1[7];
+
+						pDstYUV[17] =pNextLineSrc1[16];
+						pDstYUV[21] =pNextLineSrc1[17];
+						pDstYUV[25] =pNextLineSrc1[18];
+						pDstYUV[29] =pNextLineSrc1[19];
+
+					}
+					else
+					{
+
+						pDstYUV[3]  = pNextLineSrc1[4];
+						pDstYUV[7]  = pNextLineSrc1[5];
+						pDstYUV[11]  = pNextLineSrc1[6];
+						pDstYUV[15] = pNextLineSrc1[7];
+
+						pDstYUV[19]  = pNextLineSrc1[16];
+						pDstYUV[23]  = pNextLineSrc1[17];
+						pDstYUV[27]  = pNextLineSrc1[18];
+						pDstYUV[31] =  pNextLineSrc1[19];
+
+
+						pDstYUV[1] =pSrc1[4];
+						pDstYUV[5] =pSrc1[5];
+						pDstYUV[9] =pSrc1[6];
+						pDstYUV[13] =pSrc1[7];
+
+						pDstYUV[17] =pSrc1[16];
+						pDstYUV[21] =pSrc1[17];
+						pDstYUV[25] =pSrc1[18];
+						pDstYUV[29] =pSrc1[19];
+
+					}
+
+				pSrc1+=24;
+				pNextLineSrc1 +=24;
+				pDstYUV+=32;
+
+		}
+	}
+		//--------------------------------
+   	#if 1
+		pDstYUV -= 1*nw*2;
+		for( dwI=0; dwI <1; dwI++)
+		{
+			for(  dwJ=0; dwJ<nw; dwJ++)
+			{
+				pDstYUV[0] = 0x10;
+				pDstYUV[1] = 0x80;
+				pDstYUV +=2;
+			}
+		}
+
+	#endif
+	//---------------------------------
+   }
+	else
+	{
+		for( dwI=0; dwI <(nh/2); dwI++)
+		{
+			bUVSel = (dwI&0x1);
+			for( dwJ=0; dwJ<dwPacket; dwJ++)
+			{
+					//-----------y0 ~y3
+					pDstYUV[0] = pSrc1[0];
+					pDstYUV[2] = pSrc1[1];
+					pDstYUV[4] = pSrc1[2];
+					pDstYUV[6] = pSrc1[3];
+					//y4~y7
+					pDstYUV[8]  =  pSrc1[8];
+					pDstYUV[10] =  pSrc1[9];
+					pDstYUV[12] =  pSrc1[10];
+					pDstYUV[14] =  pSrc1[11];
+					//----y8~y11
+					pDstYUV[16]= pSrc1[12];
+					pDstYUV[18]= pSrc1[13];
+					pDstYUV[20] = pSrc1[14];
+					pDstYUV[22] = pSrc1[15];
+					//y12~y15
+					pDstYUV[24] =  pSrc1[20];
+					pDstYUV[26] =  pSrc1[21];
+					pDstYUV[28] =  pSrc1[22];
+					pDstYUV[30] =  pSrc1[23];
+
+					if(bUVSel)
+					{
+						pDstYUV[3] =pSrc1[4];
+						pDstYUV[7] =pSrc1[5];
+						pDstYUV[11] =pSrc1[6];
+						pDstYUV[15] =pSrc1[7];
+
+						pDstYUV[19] =pSrc1[16];
+						pDstYUV[23] =pSrc1[17];
+						pDstYUV[27] =pSrc1[18];
+						pDstYUV[31] =pSrc1[19];
+
+
+						pDstYUV[1] =pNextLineSrc1[4];
+						pDstYUV[5] =pNextLineSrc1[5];
+						pDstYUV[9] =pNextLineSrc1[6];
+						pDstYUV[13] =pNextLineSrc1[7];
+
+						pDstYUV[17] =pNextLineSrc1[16];
+						pDstYUV[21] =pNextLineSrc1[17];
+						pDstYUV[25] =pNextLineSrc1[18];
+						pDstYUV[29] =pNextLineSrc1[19];
+
+					}
+					else
+					{
+
+						pDstYUV[3]  = pNextLineSrc1[4];
+						pDstYUV[7]  = pNextLineSrc1[5];
+						pDstYUV[11]  = pNextLineSrc1[6];
+						pDstYUV[15] = pNextLineSrc1[7];
+
+						pDstYUV[19]  = pNextLineSrc1[16];
+						pDstYUV[23]  = pNextLineSrc1[17];
+						pDstYUV[27]  = pNextLineSrc1[18];
+						pDstYUV[31] =  pNextLineSrc1[19];
+
+
+						pDstYUV[1] =pSrc1[4];
+						pDstYUV[5] =pSrc1[5];
+						pDstYUV[9] =pSrc1[6];
+						pDstYUV[13] =pSrc1[7];
+
+						pDstYUV[17] =pSrc1[16];
+						pDstYUV[21] =pSrc1[17];
+						pDstYUV[25] =pSrc1[18];
+						pDstYUV[29] =pSrc1[19];
+
+					}
+
+				pSrc1+=24;
+				pNextLineSrc1 +=24;
+				pDstYUV+=32;
+
+		}
+		//------------------------------
+		memcpy(pDstYUV,(pDstYUV-nw*2),nw*2);
+		pDstYUV = pDstYUV+ nw*2;
+		//-----------------------------------
+	}
+	//--------------------------------
+   	#if 1
+		pDstYUV -= 2*nw*2;
+		for( dwI=0; dwI <2; dwI++)
+		{
+			for(  dwJ=0; dwJ<nw; dwJ++)
+			{
+				pDstYUV[0] = 0x10;
+				pDstYUV[1] = 0x80;
+				pDstYUV +=2;
+			}
+		}
+	#endif
+	//---------------------------------
+
+	}
+
+}
+
+//--------------------------------
+/* Caller holds videoslock through completion, excluding streamoff/release. */
+
+static void video_data_process(struct work_struct *p_work)
+{
+	struct hws_video *videodev = container_of(p_work, struct hws_video, videowork);
+	//unsigned long flags;
+	unsigned long devflags;
+	int nVindex=-1;
+	int i;
+	//int copysize;
+	BYTE *bBuf;
+	int in_width;
+	int in_height;
+	int in_vsize;
+	int out_size=0;
+	int nDecoder;
+	int  nCopySize;
+	int interlace=0;
+	int needRotateVideo =0;
+	int nWidth;
+	int nHeight;
+    bool no_video;
+    size_t required, source_bytes;
+    LIST_HEAD(frame_buffers);
+    u64 frame_timestamp;
+    unsigned int frame_sequence;
+	struct hws_pcie_dev *pdx = videodev->dev;
+	nDecoder = videodev->index;
+
+	spin_lock_irqsave(&pdx->videoslock[nDecoder], devflags);
+    no_video = pdx->m_curr_No_Video[nDecoder] != 0;
+    nWidth = videodev->current_out_width;
+    nHeight = videodev->curren_out_height;
+    if (!hws_frame_bytes(nWidth, nHeight, &required)) {
+        pr_warn_ratelimited("HwsClassic ch%d: invalid output %dx%d\n", nDecoder, nWidth, nHeight);
+        goto vexit;
+    }
+    out_size = required;
+	bBuf = NULL;
+	if(!no_video )
+	{
+		nVindex = -1;
+		for( i = pdx->m_nRDVideoIndex[nDecoder];i<MAX_VIDEO_QUEUE;i++)
+		{
+			if(pdx->m_VideoInfo[nDecoder].pStatusInfo[i].byLock  == MEM_LOCK)
+			{
+		    	nVindex = i;
+				bBuf =  pdx->m_VideoInfo[nDecoder].m_pVideoBufData[i];
+                in_width = pdx->m_VideoInfo[nDecoder].pStatusInfo[i].dwWidth;
+                in_height = pdx->m_VideoInfo[nDecoder].pStatusInfo[i].dwHeight;
+                interlace = pdx->m_VideoInfo[nDecoder].pStatusInfo[i].dwinterlace;
+				break;
+			}
+		}
+		if(nVindex ==-1)
+		{
+			//printk("video_data_process no data find [%d]\n",videodev->index);
+			spin_unlock_irqrestore(&pdx->videoslock[nDecoder], devflags);
+			return;
+		}
+		if(bBuf == NULL)
+		{
+			//printk("video_data_process pSrc == NULL [%d]\n",videodev->index);
+            pr_warn_ratelimited("HwsClassic ch%d: frame slot %d has NULL data\n", nDecoder, nVindex);
+            goto vexit;
+		}
+	}
+	else
+	{
+		//spin_lock_irqsave(&pdx->videoslock[nDecoder], devflags);
+		for( i = 0 ;i<MAX_VIDEO_QUEUE;i++)
+		{
+			if(pdx->m_VideoInfo[nDecoder].pStatusInfo[i].byLock  == MEM_LOCK)
+			{
+				pdx->m_VideoInfo[nDecoder].pStatusInfo[i].byLock  = MEM_UNLOCK;
+			}
+		}
+		//spin_unlock_irqrestore(&pdx->videoslock[nDecoder], devflags);
+	}
+
+    if (!no_video) {
+        /* Frame metadata belongs to the selected slot, not the latest signal. */
+        if (interlace != 0 && interlace != 1)
+            goto bad_frame;
+        if (in_width <= 0 || in_width > MAX_VIDEO_HW_W || in_height <= 0 ||
+            in_height > MAX_VIDEO_HW_H / (interlace ? 2 : 1))
+            goto bad_frame;
+        source_bytes = (size_t)in_width * in_height;
+        if (pdx->m_Device_SupportYV12 == 1)
+            source_bytes = source_bytes * 3 / 2;
+        else if (pdx->m_Device_SupportYV12 == 2)
+            source_bytes = source_bytes * 5 / 4;
+        else
+            source_bytes *= 2;
+        if (source_bytes > pdx->m_MaxHWVideoBufferSize ||
+            source_bytes > HWS_FRAME_CAPACITY)
+            goto bad_frame;
+        nCopySize = source_bytes;
+        if (interlace)
+            in_height *= 2;
+        if (!hws_frame_bytes(in_width, in_height, &source_bytes))
+            goto bad_frame;
+        in_vsize = source_bytes;
+        if (!bBuf || !pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf ||
+            !pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf ||
+            !pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf)
+            goto bad_frame;
+        needRotateVideo = nWidth == 1080 && nHeight == 1920 &&
+            ((in_width == 1280 && in_height == 720) ||
+             (in_width == 960 && in_height == 540));
+    }
+
+    frame_timestamp = ktime_get_ns();
+    frame_sequence = videodev->seqnr++;
+    hws_collect_frame_buffers(videodev, &frame_buffers);
+    while (!list_empty(&frame_buffers)) {
+        struct hwsvideo_buffer *buf;
+
+        buf = list_first_entry(&frame_buffers, struct hwsvideo_buffer, queue);
+        list_del_init(&buf->queue);
+
+        buf->vb.vb2_buf.timestamp = frame_timestamp;
+        buf->vb.field = V4L2_FIELD_NONE;
+
+        if (!buf->mem || classic_capacity(videodev, buf) < required) {
+            pr_warn_ratelimited("HwsClassic ch%d: drop small/invalid buffer output=%dx%d need=%zu capacity=%lu\n",
+                nDecoder, nWidth, nHeight, required,
+                (unsigned long)classic_capacity(videodev, buf));
+            classic_payload(buf, 0);
+            classic_complete(videodev, buf, VB2_BUF_STATE_ERROR);
+            continue;
+        }
+		// copy data to buffer
+		if(!no_video )
+		{
+
+			//--------------------
+			if(pdx->m_Device_SupportYV12 == 1)
+			{
+			if (in_vsize != out_size ||
+                ((in_width != nWidth || in_height != nHeight) &&
+                 !(in_width == nHeight && in_height == nWidth)))
+			{
+				if(pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf)
+				{
+					if(needRotateVideo==0)
+					{
+						memcpy(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,bBuf,nCopySize);
+						FillYUU2(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf,in_width,in_height,interlace);
+						VideoScaler(pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf,buf->mem,in_width,in_height,nWidth,nHeight);
+					}
+					else
+					{
+						if(pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf)
+						{
+							memcpy(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,bBuf,nCopySize);
+							FillYUU2(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf,in_width,in_height,interlace);
+							VideoScaler(pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf,pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf,in_width,in_height,nHeight,nWidth);
+							if (VideoRotate90deg(pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf,buf->mem,nHeight,nWidth,nWidth,nHeight, HWS_FRAME_CAPACITY,
+                                classic_capacity(videodev, buf)))
+                                goto buffer_error;
+						}
+						else
+						{
+						 	classic_complete(videodev, buf, VB2_BUF_STATE_ERROR);
+                        	continue;
+						}
+
+					}
+				}
+				else
+				{
+					 classic_complete(videodev, buf, VB2_BUF_STATE_ERROR);
+                     continue;
+				}
+			}
+			else
+			{
+				if((in_width== nHeight)&&(in_height==nWidth))
+				{
+					if(pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf)
+					{
+							memcpy(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,bBuf,nCopySize);
+							FillYUU2(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf,in_width,in_height,interlace);
+							if (VideoRotate90deg(pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf,buf->mem,nHeight,nWidth,nWidth,nHeight, HWS_FRAME_CAPACITY,
+                                classic_capacity(videodev, buf)))
+                                goto buffer_error;
+					}
+					else
+					{
+						classic_complete(videodev, buf, VB2_BUF_STATE_ERROR);
+                        continue;
+					}
+				}
+				else
+				{
+					memcpy(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,bBuf,nCopySize);
+					FillYUU2(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,buf->mem,in_width,in_height,interlace);
+				}
+
+			}
+		}
+		else if(pdx->m_Device_SupportYV12 == 2)
+		{
+			if (in_vsize != out_size ||
+                ((in_width != nWidth || in_height != nHeight) &&
+                 !(in_width == nHeight && in_height == nWidth)))
+			{
+				if(pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf)
+				{
+					if(needRotateVideo==0)
+					{
+						memcpy(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,bBuf,nCopySize);
+						FillNV12ToYUY2(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf,in_width,in_height,interlace);
+						VideoScaler(pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf,buf->mem,in_width,in_height,nWidth,nHeight);
+					}
+					else
+					{
+						if(pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf)
+						{
+							memcpy(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,bBuf,nCopySize);
+							FillNV12ToYUY2(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf,in_width,in_height,interlace);
+							VideoScaler(pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf,pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf,in_width,in_height,nHeight,nWidth);
+							if (VideoRotate90deg(pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf,buf->mem,nHeight,nWidth,nWidth,nHeight, HWS_FRAME_CAPACITY,
+                                classic_capacity(videodev, buf)))
+                                goto buffer_error;
+						}
+						else
+						{
+						    classic_complete(videodev, buf, VB2_BUF_STATE_ERROR);
+                        	continue;
+						}
+					}
+				}
+				else
+				{
+					 classic_complete(videodev, buf, VB2_BUF_STATE_ERROR);
+                     continue;
+				}
+			}
+			else
+			{
+				if((in_width== nHeight)&&(in_height==nWidth))
+				{
+					if(pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf)
+					{
+							memcpy(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,bBuf,nCopySize);
+							FillNV12ToYUY2(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf,in_width,in_height,interlace);
+							if (VideoRotate90deg(pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf,buf->mem,nHeight,nWidth,nWidth,nHeight, HWS_FRAME_CAPACITY,
+                                classic_capacity(videodev, buf)))
+                                goto buffer_error;
+					}
+					else
+					{
+					    classic_complete(videodev, buf, VB2_BUF_STATE_ERROR);
+                        continue;
+					}
+				}
+				else
+				{
+					memcpy(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,bBuf,nCopySize);
+					FillNV12ToYUY2(pdx->m_VideoInfo[nDecoder].m_pVideoYUV2Buf,buf->mem,in_width,in_height,interlace);
+				}
+
+			}
+		}
+		else
+		{	if (in_vsize != out_size ||
+                ((in_width != nWidth || in_height != nHeight) &&
+                 !(in_width == nHeight && in_height == nWidth)))
+			{
+				if(pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf)
+				{
+					if(needRotateVideo==0)
+					{
+						//RtlCopyMemory(m_pVideoScalerBuf,bBuf,nCopySize);
+						if (SetDeInterlace(bBuf,pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf,in_width,in_height,interlace, nCopySize, HWS_FRAME_CAPACITY))
+                            goto buffer_error;
+						VideoScaler(pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf,buf->mem,in_width,in_height,nWidth,nHeight);
+					}
+					else
+					{
+						if (SetDeInterlace(bBuf,pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf,in_width,in_height,interlace, nCopySize, HWS_FRAME_CAPACITY))
+                            goto buffer_error;
+						VideoScaler(pdx->m_VideoInfo[nDecoder].m_pVideoScalerBuf,pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf,in_width,in_height,nHeight,nWidth);
+						if (VideoRotate90deg(pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf,buf->mem,nHeight,nWidth,nWidth,nHeight, HWS_FRAME_CAPACITY,
+                                classic_capacity(videodev, buf)))
+                                goto buffer_error;
+					}
+				}
+				else
+				{
+					 classic_complete(videodev, buf, VB2_BUF_STATE_ERROR);
+                     continue;
+				}
+			}
+			else
+			{
+				if((in_width== nHeight)&&(in_height==nWidth))
+				{
+					if(pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf)
+					{
+							if (SetDeInterlace(bBuf,pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf,in_width,in_height,interlace, nCopySize, HWS_FRAME_CAPACITY))
+                            goto buffer_error;
+							if (VideoRotate90deg(pdx->m_VideoInfo[nDecoder].m_pRotateVideoBuf,buf->mem,nHeight,nWidth,nWidth,nHeight, HWS_FRAME_CAPACITY,
+                                classic_capacity(videodev, buf)))
+                                goto buffer_error;
+					}
+					else
+					{
+					    classic_complete(videodev, buf, VB2_BUF_STATE_ERROR);
+                        continue;
+					}
+				}
+				else
+				{
+
+					if (SetDeInterlace(bBuf,buf->mem,in_width,in_height,interlace, nCopySize, classic_capacity(videodev, buf)))
+                            goto buffer_error;
+				}
+
+			}
+			}
+		}
+		else
+		{
+			classic_novideo(buf->mem, nWidth, nHeight);
+		}
+
+		classic_payload(buf, required);
+        buf->vb.sequence = frame_sequence;
+        classic_complete(videodev, buf, VB2_BUF_STATE_DONE);
+        continue;
+buffer_error:
+        pr_warn_ratelimited("HwsClassic ch%d: conversion rejected in=%dx%d out=%dx%d\n",
+                            nDecoder, in_width, in_height, nWidth, nHeight);
+        classic_payload(buf, 0);
+        classic_complete(videodev, buf, VB2_BUF_STATE_ERROR);
+	}
+
+
+    goto vexit;
+bad_frame:
+    pr_warn_ratelimited("HwsClassic ch%d: drop invalid frame slot=%d\n", nDecoder, nVindex);
+vexit:
+    if (nVindex >= 0) {
+        pdx->m_VideoInfo[nDecoder].pStatusInfo[nVindex].byLock = MEM_UNLOCK;
+        pdx->m_nRDVideoIndex[nDecoder] = nVindex + 1;
+        if (pdx->m_nRDVideoIndex[nDecoder] >= MAX_VIDEO_QUEUE)
+            pdx->m_nRDVideoIndex[nDecoder] = 0;
+    }
+
+    spin_unlock_irqrestore(&pdx->videoslock[nDecoder], devflags);
+}
+static void hws_get_video_param(struct hws_pcie_dev *dev,int index)
+{
+
+	//printk( "%s(): %x \n", __func__, index);
+	int width,height;
+	width= dev->m_pVCAPStatus[index][0].dwWidth;
+	height=dev->m_pVCAPStatus[index][0].dwHeight;
+	dev->video[index].current_out_pixfmt =0;
+	dev->video[index].current_out_size_index = 0;
+	dev->video[index].current_out_width = width;
+	dev->video[index].curren_out_height = height;
+	dev->video[index].current_out_framerate = 60;
+	dev->video[index].Interlaced = 0;
+	//printk( "%s(%dx%d):  \n", __func__, width,height);
+
+}
+
+static void hws_adapters_init(struct hws_pcie_dev *dev)
+{
+  int i;
+  for (i = 0; i <MAX_VID_CHANNELS; i++) {
+		hws_get_video_param(dev,i);
+	}
+}
+static const int cs_data_fs[] = {
+	44100,
+	0,
+	48000,
+	32000,
+	0,
+	0,
+	0,
+	0,
+	88200,
+	768000,
+	96000,
+	0,
+	176000,
+	0,
+	192000,
+	0,
+};
+#if 1
+static struct snd_pcm_hardware audio_pcm_hardware = {
+    .info 				=	(SNDRV_PCM_INFO_MMAP |
+                             SNDRV_PCM_INFO_INTERLEAVED |
+                             SNDRV_PCM_INFO_BLOCK_TRANSFER |
+                             SNDRV_PCM_INFO_RESUME |
+                             SNDRV_PCM_INFO_MMAP_VALID),
+    .formats 			=	SNDRV_PCM_FMTBIT_S16_LE,
+    .rates 				=   SNDRV_PCM_RATE_48000,
+    .rate_min 			=	48000,
+    .rate_max 			=	48000,
+    .channels_min 		=	2,
+    .channels_max 		=	2,
+    .buffer_bytes_max 	=	64*1024,
+    .period_bytes_min 	=	512,
+    .period_bytes_max 	=	16*1024,
+    .periods_min 		=	2,
+    .periods_max 		=	255,
+};
+#else
+static struct snd_pcm_hardware audio_pcm_hardware ={
+	.info =  (SNDRV_PCM_INFO_INTERLEAVED |SNDRV_PCM_INFO_BLOCK_TRANSFER ),
+	.formats = (SNDRV_PCM_FMTBIT_S16_LE),
+	.rates = SNDRV_PCM_RATE_KNOT | SNDRV_PCM_RATE_48000,
+	.rate_min = 48000,
+	.rate_max = 48000,
+	.channels_min = 2,
+	.channels_max =2,
+	.period_bytes_min = HWS_AUDIO_CELL_SIZE,
+	.period_bytes_max = HWS_AUDIO_CELL_SIZE,
+	.periods_min      = 4,
+	.periods_max      = 4,
+	.buffer_bytes_max = HWS_AUDIO_CELL_SIZE*4,
+};
+#endif
+static int hws_pcie_audio_open(struct snd_pcm_substream *substream)
+{
+	struct hws_audio *drv = snd_pcm_substream_chip(substream);
+	struct snd_pcm_runtime *runtime = substream->runtime;
+
+
+    drv->sample_rate_out        = 48000;
+    drv->channels               = 2;
+	//printk(KERN_INFO "%s() index:%x\n",__func__,drv->index);
+    runtime->hw = audio_pcm_hardware;
+    drv->substream = substream;
+	//snd_pcm_hw_constraint_minmax(runtime,SNDRV_PCM_HW_PARAM_RATE,setrate,setrate);
+	return 0;
+}
+
+static int hws_pcie_audio_close(struct snd_pcm_substream *substream)
+{
+//	struct hws_audio *chip = snd_pcm_substream_chip(substream);
+	//printk(KERN_INFO "%s() \n",__func__);
+	return 0;
+}
+static int hws_pcie_audio_hw_params(struct snd_pcm_substream *substream, struct snd_pcm_hw_params *hw_params)
+{
+	//printk(KERN_INFO "%s() \n",__func__);
+	return snd_pcm_lib_malloc_pages(substream, params_buffer_bytes(hw_params));
+}
+
+static int hws_pcie_audio_hw_free(struct snd_pcm_substream *substream)
+{
+	//printk(KERN_INFO "%s() \n",__func__);
+	struct hws_audio *drv = snd_pcm_substream_chip(substream);
+
+	cancel_work_sync(&drv->audiowork);
+	return snd_pcm_lib_free_pages(substream);
+}
+
+static int hws_pcie_audio_prepare(struct snd_pcm_substream *substream)
+{
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	struct hws_audio *drv = snd_pcm_substream_chip(substream);
+	//struct hws_pcie_dev *dev= drv->dev;
+	//int i;
+	unsigned long flags;
+	//printk(KERN_INFO "%s() index:%x\n",__func__,drv->index);
+
+	spin_lock_irqsave(&drv->ring_lock, flags);
+    drv->ring_size_byframes = runtime->buffer_size;
+    drv->ring_wpos_byframes = 0;
+    drv->period_size_byframes = runtime->period_size;
+    drv->period_used_byframes = 0;
+	drv->ring_offsize =0;
+	drv->ring_over_size =0;
+    spin_unlock_irqrestore(&drv->ring_lock, flags);
+
+	return 0;
+}
+static int hws_pcie_audio_trigger(struct snd_pcm_substream *substream, int cmd)
+{
+	struct hws_audio *chip = snd_pcm_substream_chip(substream);
+	struct hws_pcie_dev *dev= chip->dev;
+
+	if (READ_ONCE(dev->removing))
+		return cmd == SNDRV_PCM_TRIGGER_STOP ? 0 : -ENODEV;
+	switch(cmd){
+		case SNDRV_PCM_TRIGGER_START:
+			//HWS_PCIE_READ(HWS_DMA_BASE(chip->index), HWS_DMA_STATUS);
+			//start dma
+			//HWS_PCIE_WRITE(HWS_INT_BASE, HWS_DMA_MASK(chip->index), 0x00000001);
+			//HWS_PCIE_WRITE(HWS_DMA_BASE(chip->index), HWS_DMA_START, 0x00000001);
+			//printk(KERN_INFO "SNDRV_PCM_TRIGGER_START index:%x\n",chip->index);
+	 		chip->ring_wpos_byframes = 0;
+        	chip->period_used_byframes = 0;
+			StartAudioCapture(dev,chip->index);
+			break;
+		case SNDRV_PCM_TRIGGER_STOP:
+			//stop dma
+			//HWS_PCIE_WRITE(HWS_INT_BASE, HWS_DMA_MASK(chip->index), 0x000000000);
+			//HWS_PCIE_WRITE(HWS_DMA_BASE(chip->index), HWS_DMA_START, 0x00000000);
+			//printk(KERN_INFO "SNDRV_PCM_TRIGGER_STOP index:%x\n",chip->index);
+			StopAudioCapture(dev,chip->index);
+			break;
+		default:
+			return -EINVAL;
+			break;
+	}
+	return 0;
+}
+//-------------------------------------------------
+
+
+//-------------------------------------------------
+static snd_pcm_uframes_t hws_pcie_audio_pointer(struct snd_pcm_substream *substream)
+{
+	struct hws_audio *drv = snd_pcm_substream_chip(substream);
+	//struct snd_pcm_runtime *runtime = substream->runtime;
+	snd_pcm_uframes_t pos;
+	int dwAudioCh;
+	unsigned long flags;
+	dwAudioCh = drv->index;
+	//printk(KERN_INFO "%s() index:%x\n",__func__,dwAudioCh);
+	spin_lock_irqsave(&drv->ring_lock,flags);  //spin_lock
+    pos = drv->ring_wpos_byframes;
+    spin_unlock_irqrestore(&drv->ring_lock,flags); //spin_unlock
+	 return pos;
+}
+
+static struct snd_pcm_ops hws_pcie_pcm_ops ={
+	.open =			hws_pcie_audio_open,
+	.close = 		hws_pcie_audio_close,
+	.ioctl =		snd_pcm_lib_ioctl,
+	.hw_params = 	hws_pcie_audio_hw_params,
+	.hw_free =		hws_pcie_audio_hw_free,
+	.prepare =		hws_pcie_audio_prepare,
+	.trigger =		hws_pcie_audio_trigger,
+	.pointer =		hws_pcie_audio_pointer
+};
+
+static int __maybe_unused hws_audio_register(struct hws_pcie_dev *dev)
+{
+	struct snd_pcm		*pcm;
+	struct snd_card 	*card;
+	int ret;
+	int i;
+	int ai_index;
+	//char audioname[100];
+
+	//printk("hws_audio_register Start\n");
+	ai_index = dev->m_Device_PortID*dev->m_nCurreMaxVideoChl+1;
+
+	for(i=0;i<dev->m_nCurreMaxVideoChl;i++){
+		char card_id[16];
+    	char card_name[32];
+    	char pcm_name[32];
+		snprintf(card_id,   sizeof(card_id),   "%s%d",HWS_AUDOI_NAME,ai_index + i);
+   		snprintf(card_name, sizeof(card_name), "%s %d", HWS_AUDOI_NAME,ai_index + i);
+    	snprintf(pcm_name,  sizeof(pcm_name),  "%s %d PCM", HWS_AUDOI_NAME,ai_index + i);
+		//sprintf(audioname,"%s %d",HWS_AUDOI_NAME,i+ai_index);
+		//printk("%s\n",audioname);
+		ret = snd_card_new(&dev->pdev->dev, -1, card_id, THIS_MODULE,	sizeof(struct hws_audio), &card);
+	   // ret = snd_card_new(&dev->pdev->dev, audio_index[i], audio_id[i], THIS_MODULE,	sizeof(struct hws_audio), &card);
+		if (ret < 0){
+			printk(KERN_ERR "%s() ERROR: snd_card_new failed <%d>\n",__func__, ret);
+			return ret;
+		}
+		dev->audio[i].card = card;
+		//strcpy(card->driver, KBUILD_MODNAME);
+		//sprintf(card->shortname, "%s",audioname);
+		//sprintf(card->longname, "%s",card->shortname);
+		strscpy(card->driver, KBUILD_MODNAME, sizeof(card->driver));
+        strscpy(card->shortname, card_name, sizeof(card->shortname));
+        snprintf(card->longname, sizeof(card->longname), "%s at %s", card_name, pci_name(dev->pdev));
+
+		ret = snd_pcm_new(card,pcm_name,0,0,1,&pcm);
+		if (ret < 0){
+			printk(KERN_ERR "%s() ERROR: snd_pcm_new failed <%d>\n",__func__, ret);
+			return ret;
+		}
+		dev->audio[i].index=i;
+		dev->audio[i].dev=dev;
+
+		pcm->private_data = &dev->audio[i];
+		//strcpy(pcm->name,audioname);
+		strscpy(pcm->name, pcm_name, sizeof(pcm->name));
+		snd_pcm_set_ops(pcm,SNDRV_PCM_STREAM_CAPTURE,&hws_pcie_pcm_ops);
+		//snd_pcm_lib_preallocate_pages_for_all(pcm, SNDRV_DMA_TYPE_DEV,snd_dma_pci_data(dev->pdev), HWS_AUDIO_CELL_SIZE*4, HWS_AUDIO_CELL_SIZE*4);
+		 snd_pcm_lib_preallocate_pages_for_all(
+            pcm,
+            SNDRV_DMA_TYPE_CONTINUOUS,
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,1,0))
+			card->dev,
+#else
+            snd_dma_continuous_data(GFP_KERNEL),
+#endif
+            audio_pcm_hardware.buffer_bytes_max,
+            audio_pcm_hardware.buffer_bytes_max
+            );
+		//----------------------------
+		  dev->audio[i].sample_rate_out        = 48000;
+    	  dev->audio[i].channels               = 2;
+		  dev->audio[i].resampled_buf_size = dev->audio[i].sample_rate_out * 2/* sample bytes */ * dev->audio[i].channels /* channels */;
+		  //dev->audio[i].resampled_buf = vmalloc(dev->audio[i].resampled_buf_size);
+		//if(dev->audio[i].resampled_buf == NULL)
+		//	return ret;
+		//-----------------
+		spin_lock_init(&dev->audio[i].ring_lock);
+		INIT_WORK(&dev->audio[i].audiowork,audio_data_process);
+		ret = snd_card_register(card);
+		if ( ret < 0) {
+			printk(KERN_ERR "%s() ERROR: snd_card_register failed\n",__func__);
+			return ret;
+		}
+
+	}
+	//printk("hws_audio_register End\n");
+	return 0;
+}
+
+static void WRITE_REGISTER_ULONG(struct hws_pcie_dev *pdx, u32 offset, u32 value)
+{
+	if (!READ_ONCE(pdx->mmio_dead))
+		iowrite32(value, (u8 __iomem *)pdx->map_bar0_addr + offset);
+}
+
+static u32 READ_REGISTER_ULONG(struct hws_pcie_dev *pdx, u32 offset)
+{
+	if (READ_ONCE(pdx->mmio_dead))
+		return U32_MAX;
+	return ioread32((u8 __iomem *)pdx->map_bar0_addr + offset);
+}
+
+static int Check_Busy(struct hws_pcie_dev *pdx)
+{
+	unsigned int i;
+
+	for (i = 0; i < 100; ++i) {
+		u32 status = READ_REGISTER_ULONG(pdx, CVBS_IN_BASE);
+
+		if (status == U32_MAX) {
+			WRITE_ONCE(pdx->mmio_dead, true);
+			return -ENODEV;
+		}
+		if (!(status & BIT(3)))
+			return 0;
+		msleep(10);
+	}
+	dev_warn(&pdx->pdev->dev, "DMA stop timeout\n");
+	return -ETIMEDOUT;
+}
+
+static void StopDsp(struct hws_pcie_dev *pdx)
+{
+	//int j, i;
+	u32  statusreg;
+	statusreg = READ_REGISTER_ULONG(pdx,(u32)(CVBS_IN_BASE));
+	if (statusreg == U32_MAX)
+	{
+		WRITE_ONCE(pdx->mmio_dead, true);
+			return;
+	}
+	WRITE_REGISTER_ULONG(pdx,(u32)(CVBS_IN_BASE), 0x10);
+	if (Check_Busy(pdx) == -ENODEV)
+		return;
+	WRITE_REGISTER_ULONG(pdx,( CVBS_IN_BASE + (2 * PCIE_BARADDROFSIZE)), 0x00);
+
+
+}
+static void EnableVideoCapture(struct hws_pcie_dev *pdx,int index,int en)
+{
+	ULONG status;
+	int enable;
+	if(pdx->m_PciDeviceLost) return;
+	status = READ_REGISTER_ULONG(pdx,(CVBS_IN_BASE+2*PCIE_BARADDROFSIZE));
+	if(en)
+	{
+		enable =1;
+		enable = enable<<index;
+		status =  status|enable;
+	}
+	else
+	{
+		enable =1;
+		enable = enable<<index;
+		enable = ~enable;
+		status =  status&enable;
+	}
+	pdx->m_bVCapStarted[index] = en;
+	WRITE_REGISTER_ULONG(pdx,( CVBS_IN_BASE + (2 * PCIE_BARADDROFSIZE)), status);
+	status = READ_REGISTER_ULONG(pdx,(CVBS_IN_BASE+2*PCIE_BARADDROFSIZE));
+	//printk("EnableVideoCapture[%d]=%X %d \n",index,status,pdx->m_bVCapStarted[index]);
+}
+static void EnableAudioCapture(struct hws_pcie_dev *pdx, int index, int en)
+{
+	unsigned long flags;
+	u32 reg = CVBS_IN_BASE + 3 * PCIE_BARADDROFSIZE;
+	u32 status;
+
+	if (index < 0 || index > 4 || (index == 4 && !pdx->m_nCurreMaxLineInChl))
+		return;
+	/* Register 3 is shared by embedded PCM and the independent Line In. */
+	spin_lock_irqsave(&pdx->audio_enable_lock, flags);
+	if (!pdx->m_PciDeviceLost) {
+		status = READ_REGISTER_ULONG(pdx, reg);
+		if (status != 0xffffffffU) {
+			if (index < 4)
+				pdx->m_bACapStarted[index] = en;
+			WRITE_REGISTER_ULONG(pdx, reg, en ? status | BIT(index) : status & ~BIT(index));
+		}
+	}
+	spin_unlock_irqrestore(&pdx->audio_enable_lock, flags);
+}
+
+#include "../../classic_linein.h"
+
+static int SetVideoFormteSize(struct hws_pcie_dev *pdx,int ch,int w,int h)
+{
+	    int hf_size;
+	   int down_size;
+	   //int frame_size;
+	   //int buf_cnt;
+
+		if(pdx->m_Device_SupportYV12 ==0)
+		{
+			hf_size = (w*h)/(16*128);
+			hf_size = hf_size*16*128;
+			down_size = (w*h*2)-hf_size;
+		}
+		else if(pdx->m_Device_SupportYV12 ==1)
+	   	{
+			hf_size = (w*h*12)/(16*16*128);
+			hf_size = hf_size*16*128;
+			down_size = ((w*h*12)/8)-hf_size;
+	   	}
+		else
+		{
+			hf_size = (w*h*5)/(8*16*128);
+			hf_size = hf_size*16*128;
+			down_size = ((w*h*5)/4)-hf_size;
+		}
+			pdx->m_format[ch].dwWidth = w;		 // Image Width
+			pdx->m_format[ch].dwWidth = w;		 // Image Width
+			pdx->m_format[ch].HLAF_SIZE = hf_size;
+			pdx->m_format[ch].DWON_SIZE =down_size;
+			//DbgPrint("[MV-X1]-CH0 SetVideoFormteSize = %d %d \n",m_format[ch].HLAF_SIZE,m_format[ch].DWON_SIZE);
+
+		return 1;
+
+}
+
+static void DmaMemFreePool(struct hws_pcie_dev *pdx)
+	{
+		//Trace t("DmaMemFreePool()");
+		int					i	= 0,k;
+
+		unsigned long phyvirt_addr;
+		if(pdx->m_bBufferAllocate == TRUE)
+		{
+			//---------------
+			for(i=0; i<pdx->m_nMaxChl; i++)
+			{
+				if(pdx->m_pbyVideoBuffer[i])
+				{
+					//printk("DmaMemFreePool ::m_pbyVideoBuffer = %p\n",  pdx->m_pbyVideoBuffer[i]);
+					#if 0
+					for (phyvirt_addr=(unsigned long)pdx->m_pbyVideoBuffer_area[i]; phyvirt_addr < ((unsigned long)pdx->m_pbyVideoBuffer_area[i] + pdx->m_MaxHWVideoBufferSize);phyvirt_addr+=PAGE_SIZE)
+					{
+						// clear all pages
+						ClearPageReserved(virt_to_page(phyvirt_addr));
+					}
+					kfree(pdx->m_pbyVideoBuffer[i]);
+					#else
+						dma_free_coherent(&pdx->pdev->dev, pdx->m_MaxHWVideoBufferSize, pdx->m_pbyVideoBuffer[i], pdx->m_pbyVideo_phys[i]);
+					#endif
+					pdx->m_pbyVideoBuffer[i] = NULL;
+				}
+			}
+			for(i=0; i<pdx->m_nCurreMaxVideoChl;i++)
+			{
+				if(pdx->m_VideoInfo[i].m_pVideoScalerBuf !=NULL)
+				{
+					vfree(pdx->m_VideoInfo[i].m_pVideoScalerBuf);
+					pdx->m_VideoInfo[i].m_pVideoScalerBuf = NULL;
+				}
+
+				if(pdx->m_VideoInfo[i].m_pVideoYUV2Buf !=NULL)
+				{
+					vfree(pdx->m_VideoInfo[i].m_pVideoYUV2Buf);
+					pdx->m_VideoInfo[i].m_pVideoYUV2Buf = NULL;
+				}
+
+				if(pdx->m_VideoInfo[i].m_pRotateVideoBuf !=NULL)
+				{
+					vfree(pdx->m_VideoInfo[i].m_pRotateVideoBuf);
+					pdx->m_VideoInfo[i].m_pRotateVideoBuf = NULL;
+				}
+				for( k=0; k<MAX_VIDEO_QUEUE;k++)
+				{
+					if(pdx->m_VideoInfo[i].m_pVideoBufData[k])
+					{
+						for (phyvirt_addr=(unsigned long)pdx->m_VideoInfo[i].m_pVideoData_area[k]; phyvirt_addr < ((unsigned long)pdx->m_VideoInfo[i].m_pVideoData_area[k] + pdx->m_MaxHWVideoBufferSize);phyvirt_addr+=PAGE_SIZE)
+						{
+								// clear all pages
+								ClearPageReserved(virt_to_page(phyvirt_addr));
+						}
+						kfree(pdx->m_VideoInfo[i].m_pVideoBufData[k]);
+						pdx->m_VideoInfo[i].m_pVideoBufData[k]= NULL;
+					}
+				}
+				//----audio release
+				for( k=0; k<MAX_AUDIO_QUEUE;k++)
+				{
+					if(pdx->m_AudioInfo[i].m_pAudioBufData[k])
+					{
+						for (phyvirt_addr=(unsigned long)pdx->m_AudioInfo[i].m_pAudioData_area[k]; phyvirt_addr < ((unsigned long)pdx->m_AudioInfo[i].m_pAudioData_area[k] + pdx->m_dwAudioPTKSize);phyvirt_addr+=PAGE_SIZE)
+						{
+								// clear all pages
+								ClearPageReserved(virt_to_page(phyvirt_addr));
+						}
+						kfree(pdx->m_AudioInfo[i].m_pAudioBufData[k]);
+						pdx->m_AudioInfo[i].m_pAudioBufData[k] = NULL;
+					}
+				}
+
+			}
+			pdx->m_bBufferAllocate = FALSE;
+		}
+	}
+
+
+static int  DmaMemAllocPool(struct hws_pcie_dev *pdx)
+	{
+		u32			status	= 0;
+		uint8_t				i,k;
+        dma_addr_t phy_addr;
+
+		unsigned long phyvirt_addr;
+		if(pdx->m_bBufferAllocate == TRUE)
+		{
+			DmaMemFreePool(pdx);
+		}
+		//------------
+		for(i=0; i<pdx->m_nMaxChl; i++)
+		{
+
+			//printk("kmalloc [%d]size=%X************\n", i,pdx->m_MaxHWVideoBufferSize);
+			pdx->m_pbyVideoBuffer[i] = dma_alloc_coherent(&pdx->pdev->dev, pdx->m_MaxHWVideoBufferSize, &pdx->m_pbyVideo_phys[i], GFP_KERNEL);
+
+
+			if(pdx->m_pbyVideoBuffer[i]== NULL)
+			{
+				printk("m_pbyVideoBuffer[%d] mem Allocate Fail ************\n", i);
+				pdx->m_bBufferAllocate = TRUE;
+				DmaMemFreePool(pdx);
+				pdx->m_bBufferAllocate = FALSE;
+				status = -1;
+				return status;
+			}
+			#if 0
+			pdx->m_pbyVideoBuffer_area[i] = (char *)(((unsigned long)pdx->m_pbyVideoBuffer[i] + PAGE_SIZE -1) & PAGE_MASK);
+			for (phyvirt_addr=(unsigned long)pdx->m_pbyVideoBuffer_area[i]; phyvirt_addr < ((unsigned long)pdx->m_pbyVideoBuffer_area[i] + (pdx->m_MaxHWVideoBufferSize));
+			phyvirt_addr+=PAGE_SIZE)
+			{
+				// reserve all pages to make them remapable
+				SetPageReserved(virt_to_page(phyvirt_addr));
+			}
+			memset(pdx->m_pbyVideoBuffer[i] , 0x0,(pdx->m_MaxHWVideoBufferSize) );
+			phy_addr= (dma_addr_t)virt_to_phys(pdx->m_pbyVideoBuffer[i]);
+			pdx->m_pbyVideo_phys[i] = phy_addr;
+			#else
+				phy_addr = 	pdx->m_pbyVideo_phys[i];
+			#endif
+			//printk("PHY= %X=%X\n",phy_addr,pdx->m_pbyVideo_phys[i]);
+
+			if (!i && pdx->m_nCurreMaxLineInChl && !linein_dma_valid(pdx)) {
+				dev_err(&pdx->pdev->dev, "Line In DMA crosses PCI window\n");
+				pdx->m_bBufferAllocate = TRUE;
+				DmaMemFreePool(pdx);
+				return -ERANGE;
+			}
+			pdx->m_dwVideoBuffer[i] = 	  ((u64)phy_addr)&0xFFFFFFFF;
+			pdx->m_dwVideoHighBuffer[i] = ((u64)phy_addr>>32)&0xFFFFFFFF;;
+
+			pdx->m_pbyAudioBuffer[i] = (BYTE *)(pdx->m_pbyVideoBuffer[i] + pdx->m_MaxHWVideoBufferSize -MAX_AUDIO_CAP_SIZE );
+			#if 0
+				phy_addr= (dma_addr_t)virt_to_phys(pdx->m_pbyAudioBuffer[i]);
+			#else
+				phy_addr = pdx->m_pbyVideo_phys[i] + (pdx->m_MaxHWVideoBufferSize -MAX_AUDIO_CAP_SIZE);
+			#endif
+			pdx->m_pbyAudio_phys[i] = phy_addr;
+
+			pdx->m_dwAudioBuffer[i] =    pdx->m_dwVideoBuffer[i]+ pdx->m_MaxHWVideoBufferSize -MAX_AUDIO_CAP_SIZE;
+			pdx->m_dwAudioBufferHigh[i] = pdx->m_dwVideoHighBuffer[i];
+			//printk("[MV]Mem Video::m_dwVideoBuffer[%d] = %x\n", i, pdx->m_dwVideoBuffer[i]);
+			//printk("[MV]Mem Video::m_dwVideoHighBuffer[%d] = %x\n", i, pdx->m_dwVideoHighBuffer[i]);
+			//printk("[MV]Mem Audio::m_dwAudioBuffer[%d] = %x\n", i, pdx->m_dwAudioBuffer[i]);
+			//printk("[MV]Mem Audio::m_dwAudioBufferHigh[%d] = %x\n", i, pdx->m_dwAudioBufferHigh[i]);
+
+		}
+
+
+         //KdPrint(("Mem allocate::m_dwAudioBuffer[%d] = %x\n", i, pdx->m_dwAudioBuffer));
+		//-------------- video buffer
+		for(i=0; i<pdx->m_nCurreMaxVideoChl; i++)
+		{
+			pdx->m_VideoInfo[i].m_pVideoScalerBuf = vmalloc(MAX_VIDEO_HW_W*MAX_VIDEO_HW_H*2);
+			if(pdx->m_VideoInfo[i].m_pVideoScalerBuf ==NULL)
+			{
+					pdx->m_bBufferAllocate = TRUE;
+					DmaMemFreePool(pdx);
+					pdx->m_bBufferAllocate = FALSE;
+					status = -1;
+					return status;
+			}
+
+			pdx->m_VideoInfo[i].m_pVideoYUV2Buf = vmalloc(MAX_VIDEO_HW_W*MAX_VIDEO_HW_H*2);
+			if(pdx->m_VideoInfo[i].m_pVideoYUV2Buf ==NULL)
+			{
+					pdx->m_bBufferAllocate = TRUE;
+					DmaMemFreePool(pdx);
+					pdx->m_bBufferAllocate = FALSE;
+					status = -1;
+					return status;
+			}
+
+			pdx->m_VideoInfo[i].m_pRotateVideoBuf = vmalloc(MAX_VIDEO_HW_W*MAX_VIDEO_HW_H*2);
+			if(pdx->m_VideoInfo[i].m_pRotateVideoBuf ==NULL)
+			{
+					pdx->m_bBufferAllocate = TRUE;
+					DmaMemFreePool(pdx);
+					pdx->m_bBufferAllocate = FALSE;
+					status = -1;
+					return status;
+			}
+
+			for( k=0; k<MAX_VIDEO_QUEUE;k++)
+			{
+
+
+				pdx->m_VideoInfo[i].m_pVideoBufData[k] = kmalloc((pdx->m_MaxHWVideoBufferSize), GFP_KERNEL);
+				if(!pdx->m_VideoInfo[i].m_pVideoBufData[k])
+				{
+
+					pdx->m_bBufferAllocate = TRUE;
+					DmaMemFreePool(pdx);
+					pdx->m_bBufferAllocate = FALSE;
+					status = -1;
+					return status;
+
+				}
+				else
+				{
+
+					pdx->m_VideoInfo[i].m_pVideoData_area[k] = (char *)(((unsigned long)pdx->m_VideoInfo[i].m_pVideoBufData[k]+ PAGE_SIZE -1) & PAGE_MASK);
+					for (phyvirt_addr=(unsigned long)pdx->m_VideoInfo[i].m_pVideoData_area[k]; phyvirt_addr < ((unsigned long)pdx->m_VideoInfo[i].m_pVideoData_area[k] + (pdx->m_MaxHWVideoBufferSize));
+						phyvirt_addr+=PAGE_SIZE)
+					{
+							// reserve all pages to make them remapable
+							SetPageReserved(virt_to_page(phyvirt_addr));
+					}
+					memset(pdx->m_VideoInfo[i].m_pVideoBufData[k],0x0,pdx->m_MaxHWVideoBufferSize );
+				}
+			}
+		}
+
+	   //----------audio alloc
+	   #if 1
+		for(i=0; i<pdx->m_nCurreMaxVideoChl; i++)
+		{
+			for( k=0; k<MAX_AUDIO_QUEUE;k++)
+			{
+				pdx->m_AudioInfo[i].m_pAudioBufData[k] =kmalloc(pdx->m_dwAudioPTKSize, GFP_KERNEL);
+				if(!pdx->m_AudioInfo[i].m_pAudioBufData[k])
+				{
+					pdx->m_bBufferAllocate = TRUE;
+					DmaMemFreePool(pdx);
+					pdx->m_bBufferAllocate = FALSE;
+		    		status = -1;
+					return status;
+				}
+				else
+				{
+					pdx->m_AudioInfo[i].pStatusInfo[k].byLock = MEM_UNLOCK;
+					pdx->m_AudioInfo[i].m_pAudioData_area[k] = (char *)(((unsigned long)pdx->m_AudioInfo[i].m_pAudioBufData[k] + PAGE_SIZE -1) & PAGE_MASK);
+					for (phyvirt_addr=(unsigned long)pdx->m_AudioInfo[i].m_pAudioData_area[k]; phyvirt_addr < ((unsigned long)pdx->m_AudioInfo[i].m_pAudioData_area[k]  + pdx->m_dwAudioPTKSize);
+							phyvirt_addr+=PAGE_SIZE)
+					{
+						// reserve all pages to make them remapable
+						SetPageReserved(virt_to_page(phyvirt_addr));
+					}
+				}
+			}
+		}
+	   #endif
+		//------------------------------------------------------------
+		//KdPrint(("Mem allocate::m_pAudioData = %x\n",  pdx->m_pAudioData));
+		pdx->m_bBufferAllocate = TRUE;
+		//KdPrint(("DmaMemAllocPool  ed\n"));
+		return 0;
+}
+
+static void StopDevice(struct hws_pcie_dev *pdx)
+	{							// StopDevice
+		//Trace t("StopDevice()");
+		int i;
+		//int   device_lost =0;
+		u32  statusreg;
+        StopDsp(pdx);
+		statusreg = READ_REGISTER_ULONG(pdx,(0x4000));
+		//DbgPrint("[MV] Busy!!! statusreg =%X\n", statusreg);
+		if (statusreg != 0xFFFFFFFF)
+		{
+			//set to one buffer mode
+	   	   //WRITE_REGISTER_ULONG((u32)(CVBS_IN_BASE + (25*PCIE_BARADDROFSIZE)), 0x00); //Buffer 1 address
+		}
+		else
+		{
+			pdx->m_PciDeviceLost = 1;
+		}
+		pdx->m_bStartRun = 0;
+		if(pdx->m_PciDeviceLost ==0)
+		{
+			for (i = 0; i<MAX_VID_CHANNELS; i++)
+			{
+				EnableVideoCapture(pdx,i,0);
+				EnableAudioCapture(pdx,i,0);
+			}
+		}
+		//if(device_lost) return;
+		/* Free DMA only after IRQ, tasklets and workers have drained. */
+		//printk("StopDevice Done\n");
+
+
+	}
+static void CheckCardStatus(struct hws_pcie_dev *pdx)
+{
+	ULONG status;
+	status = READ_REGISTER_ULONG(pdx,(CVBS_IN_BASE+0*PCIE_BARADDROFSIZE));
+	//DbgPrint("CheckCardStatus =%X",status);
+	if((status&0x01) != 0x01)
+	{
+		//DbgPrint("CheckCardStatus =%X",status);
+		InitVideoSys(pdx,1);
+	}
+
+}
+static int CheckVideoCapture(struct hws_pcie_dev *pdx,int index)
+{
+	ULONG status;
+	int enable;
+	status = READ_REGISTER_ULONG(pdx,(CVBS_IN_BASE+2*PCIE_BARADDROFSIZE));
+	enable = (status >>index)&0x01;
+	return enable;
+}
+static int CheckAudioCapture(struct hws_pcie_dev *pdx,int index)
+{
+	ULONG status;
+	int enable;
+	status = READ_REGISTER_ULONG(pdx,(CVBS_IN_BASE+3*PCIE_BARADDROFSIZE));
+	enable = (status >>index)&0x01;
+	return enable;
+}
+
+static int  StartAudioCapture(struct hws_pcie_dev *pdx,int index)
+{
+	int j;
+
+	if(pdx->m_bACapStarted[index]==1)
+	{
+		if(CheckAudioCapture(pdx,index) ==0)
+		{
+			CheckCardStatus(pdx);
+			EnableAudioCapture(pdx,index,1);
+		}
+		//DbgPrint("Re StartAudioCapture =%d",index);
+		return -1;
+	}
+	CheckCardStatus(pdx);
+	WRITE_ONCE(pdx->m_bAudioRun[index], 1);
+	pdx->m_bAudioStop[index] = 0;
+	pdx->m_nAudioBufferIndex[index] =0;
+	pdx->audio_data[index]=0;
+	pdx->m_nRDAudioIndex[index] =0;
+	for(j=0; j<MAX_AUDIO_QUEUE;j++)
+	{
+		pdx->m_AudioInfo[index].pStatusInfo[j].byLock = MEM_UNLOCK;
+	}
+	pdx->m_AudioInfo[index].dwisRuning =1;
+	EnableAudioCapture(pdx,index,1);
+	return 0;
+}
+
+static int StartVideoCapture(struct hws_pcie_dev *pdx,int index)
+{
+	int j;
+	//unsigned long flags;
+	if(pdx->m_bVCapStarted[index]==1)
+	{
+
+		CheckCardStatus(pdx);
+		if(CheckVideoCapture(pdx,index) ==0)
+		{
+			EnableVideoCapture(pdx,index,1);
+		}
+		return -1;
+	}
+	//--------------------
+	CheckCardStatus(pdx);
+	//--------------------
+	//spin_lock_irqsave(&pdx->videoslock[index], flags);
+	for (j = 0; j<MAX_VIDEO_QUEUE; j++)
+	{
+			pdx->m_pVCAPStatus[index][j].byLock = MEM_UNLOCK;
+			pdx->m_pVCAPStatus[index][j].byPath = 2;
+			pdx->m_VideoInfo[index].pStatusInfo[j].byLock = MEM_UNLOCK;
+	}
+	pdx->m_nRDVideoIndex[index]=0;
+	pdx->m_VideoInfo[index].dwisRuning = 1;
+	pdx->m_VideoInfo[index].m_nVideoIndex =0;
+	//spin_unlock_irqrestore(&pdx->videoslock[index], flags);
+
+	pdx->m_bChangeVideoSize[index] = 0;
+	pdx->m_bVCapIntDone[index] = 1;
+	pdx->m_pVideoEvent[index] = 1;
+	pdx->m_nVideoBusy[index] =0;
+	pdx->video_data[index]  =0;
+	EnableVideoCapture(pdx,index,1);
+	return 0;
+}
+
+static void StopVideoCapture(struct hws_pcie_dev *pdx,int index)
+{
+	//int inc=0;
+
+	if(pdx->m_bVCapStarted[index] ==0) return;
+	//pdx->m_nVideoIndex[index] =0;
+	pdx->m_VideoInfo[index].dwisRuning = 0;
+	pdx->m_bVideoStop[index] = 1;
+	pdx->m_pVideoEvent[index] = 0;
+	pdx->m_bChangeVideoSize[index] = 0;
+	#if 0
+	while(1)
+	{
+		if(pdx->m_bVideoStop[index] ==0)
+		{
+			break;
+		}
+		inc++;
+		if(inc >2000)
+		{
+			break;
+		}
+		msleep(10);
+	}
+	#endif
+	EnableVideoCapture(pdx,index,0);
+	pdx->m_bVCapIntDone[index] = 0;
+}
+static void StopAudioCapture(struct hws_pcie_dev *pdx,int index)
+{
+	//int inc=0;
+	if(pdx->m_bAudioRun[index] ==0) return;
+	WRITE_ONCE(pdx->m_bAudioRun[index], 0);
+	pdx->m_bAudioStop[index] = 1;
+	pdx->m_nAudioBufferIndex[index] =0;
+	pdx->m_AudioInfo[index].dwisRuning =0;
+	#if 0
+	while(1)
+	{
+		if(pdx->m_bAudioStop[index] ==0)
+		{
+			break;
+		}
+		inc++;
+		if(inc >2000)
+		{
+			break;
+		}
+		msleep(10);
+	}
+	#endif
+	EnableAudioCapture(pdx,index,0);
+}
+//-----------------------------
+
+
+//-----------------------------
+static int MemCopyVideoToSteam(struct hws_pcie_dev *pdx,int nDecoder)
+	{
+		int nIndex = -1;
+		//int i=0 ;
+		int status =-1;
+		BYTE *bBuf = NULL;
+		BYTE *pSrcBuf= NULL;
+		BYTE *pDmaSrcBuf= NULL;
+		int dwSrcPitch;
+		//int dwMaskPitch;
+		int copysize;
+		int nw,nh;
+		int interlace;
+		int mVideoBufIndex;
+		int halfsize;
+		int *pMask;
+		int  line_cnt=0;
+		unsigned long flags;
+
+		spin_lock_irqsave(&pdx->videoslock[nDecoder], flags);
+		nw = pdx->m_pVCAPStatus[nDecoder][0].dwWidth ;
+		nh = pdx->m_pVCAPStatus[nDecoder][0].dwHeight;
+        interlace = pdx->m_pVCAPStatus[nDecoder][0].dwinterlace;
+        spin_unlock_irqrestore(&pdx->videoslock[nDecoder], flags);
+        if (nw <= 0 || nh <= 0 || (nw & 1) || nw > MAX_VIDEO_HW_W ||
+            (interlace != 0 && interlace != 1) ||
+            nh > MAX_VIDEO_HW_H / (interlace ? 2 : 1))
+		{
+			return -1;
+		}
+		mVideoBufIndex = pdx->m_nVideoBufferIndex[nDecoder];
+
+		if(pdx->m_Device_SupportYV12 ==1)
+		{
+			dwSrcPitch = nw*12/8;
+		}
+		else
+		{
+			dwSrcPitch = nw*2;
+		}
+		if(mVideoBufIndex== 1)
+		{
+
+			pDmaSrcBuf = pdx->m_pbyVideoBuffer[nDecoder];
+			copysize = pdx->m_format[nDecoder].HLAF_SIZE;
+			line_cnt = copysize/dwSrcPitch;
+			halfsize = copysize;
+		}
+		else
+		{
+			copysize = pdx->m_format[nDecoder].HLAF_SIZE;
+			pDmaSrcBuf = pdx->m_pbyVideoBuffer[nDecoder]+ copysize;
+			halfsize = copysize;
+			copysize = pdx->m_format[nDecoder].DWON_SIZE;
+			line_cnt = copysize/dwSrcPitch;
+
+		}
+		pMask = (int*)(pDmaSrcBuf+(copysize-(line_cnt-2)*dwSrcPitch));
+		if(*pMask == 0x55AAAA55)
+		{
+		//DbgPrint("########-*pMask-[ch=%d][index=%d]Mark=%X[%d-%d]-[%d,%d]\n",nDecoder, mVideoBufIndex,*pMask,nw,nh,line_cnt,copysize);
+		//------------------------------
+		if(pdx->m_nVideoHalfDone[nDecoder] == 1)
+		{
+			pdx->m_nVideoHalfDone[nDecoder] =0;
+		}
+		//------------------------------
+		return -1;
+		}
+		else
+		{
+			if(mVideoBufIndex== 0)
+			{
+				if(pdx->m_nVideoHalfDone[nDecoder]  ==0)
+				{
+						//DbgPrint("X1:HLAF ########-*pMask- [%d] [%d]\n",nDecoder,mVideoBufIndex);
+						*pMask = 0x55AAAA55;
+						return -1;
+				}
+				else
+				{
+					pdx->m_nVideoHalfDone[nDecoder] =0;
+				}
+			}
+			else
+			{
+
+				pdx->m_nVideoHalfDone[nDecoder] = 1;
+			}
+		}
+		//-------------------------------
+		if(pdx->m_VideoInfo[nDecoder].dwisRuning ==1)
+		{
+				nIndex = -1;
+				pSrcBuf = pDmaSrcBuf;
+				bBuf =NULL;
+				if(mVideoBufIndex== 1)
+				{
+					if(pdx->m_VideoInfo[nDecoder].pStatusInfo[pdx->m_VideoInfo[nDecoder].m_nVideoIndex].byLock== MEM_UNLOCK)
+					{
+						nIndex = pdx->m_VideoInfo[nDecoder].m_nVideoIndex;
+						bBuf = pdx->m_VideoInfo[nDecoder].m_pVideoBufData[nIndex];
+					}
+				}
+				else
+				{
+						nIndex = pdx->m_VideoInfo[nDecoder].m_nVideoIndex;
+						bBuf = pdx->m_VideoInfo[nDecoder].m_pVideoBufData[nIndex];
+				}
+				if(nIndex== -1)
+				{
+					pdx->m_VideoInfo[nDecoder].pStatusInfo[pdx->m_VideoInfo[nDecoder].m_nVideoIndex].byLock= MEM_UNLOCK;
+					nIndex = pdx->m_VideoInfo[nDecoder].m_nVideoIndex;
+					bBuf = pdx->m_VideoInfo[nDecoder].m_pVideoBufData[nIndex];
+				}
+				if(nIndex!= -1 && bBuf)
+				{
+
+					if(mVideoBufIndex== 0)
+					{
+						bBuf += halfsize;
+					}
+					//pci_dma_sync_single_for_cpu(pdx->pdev,pdx->m_pbyVideo_phys[nDecoder],pdx->m_MaxHWVideoBufferSize,2);
+					dma_sync_single_for_cpu(&pdx->pdev->dev,pdx->m_pbyVideo_phys[nDecoder],pdx->m_MaxHWVideoBufferSize,2);
+					memcpy(bBuf,pSrcBuf,copysize);
+
+					if(mVideoBufIndex== 0)
+					{
+							status = 0;
+							spin_lock_irqsave(&pdx->videoslock[nDecoder], flags);
+
+							pdx->m_VideoInfo[nDecoder].m_nVideoIndex = nIndex+1;
+							if(pdx->m_VideoInfo[nDecoder].m_nVideoIndex >= MAX_VIDEO_QUEUE)
+							{
+								pdx->m_VideoInfo[nDecoder].m_nVideoIndex =0;
+							}
+			 				pdx->m_VideoInfo[nDecoder].pStatusInfo[nIndex].dwWidth = nw ;
+			 				pdx->m_VideoInfo[nDecoder].pStatusInfo[nIndex].dwHeight = nh;
+							pdx->m_VideoInfo[nDecoder].pStatusInfo[nIndex].dwinterlace = interlace;
+							pdx->m_VideoInfo[nDecoder].pStatusInfo[nIndex].byLock = MEM_LOCK;
+
+							spin_unlock_irqrestore(&pdx->videoslock[nDecoder], flags);
+					  }
+
+				}
+				else
+				{
+					 //printk("No Buffer Write %d",nDecoder);
+					 //queue_work(pdx->wq,&pdx->video[nDecoder].videowork);
+					 pdx->m_nVideoHalfDone[nDecoder] =0;
+				}
+		}
+	*pMask = 0x55AAAA55;
+	return 0;
+}
+//------------------------------------
+static int MemCopyAudioToSteam( struct hws_pcie_dev  *pdx,int dwAudioCh)
+{
+	int i=0;
+	BYTE *bBuf = NULL;
+	BYTE *pSrcBuf= NULL;
+	int nIndex = -1;
+	unsigned long flags;
+	//int status =-1;
+	//printk("MemCopyAudioToSteam =%d",dwAudioCh);
+	if(pdx->m_nAudioBufferIndex[dwAudioCh]== 0)
+	{
+
+		pSrcBuf = pdx->m_pbyAudioBuffer[dwAudioCh]+pdx->m_dwAudioPTKSize;
+	}
+	else
+	{
+		pSrcBuf =  pdx->m_pbyAudioBuffer[dwAudioCh];
+	}
+
+	//-----------------------------------------------------
+		nIndex = -1;
+		if(pdx->m_AudioInfo[dwAudioCh].dwisRuning ==1)
+		{
+			for( i = pdx->m_AudioInfo[dwAudioCh].m_nAudioIndex;i<MAX_AUDIO_QUEUE;i++)
+			{
+				if(pdx->m_AudioInfo[dwAudioCh].pStatusInfo[i].byLock== MEM_UNLOCK)
+				{
+						nIndex =i;
+						bBuf = pdx->m_AudioInfo[dwAudioCh].m_pAudioBufData[i];
+						break;
+				}
+			}
+			if(nIndex == -1)
+			{
+				for( i = 0 ;i<pdx->m_AudioInfo[dwAudioCh].m_nAudioIndex;i++)
+				{
+					if(pdx->m_AudioInfo[dwAudioCh].pStatusInfo[i].byLock== MEM_UNLOCK)
+					{
+						nIndex =i;
+						bBuf = pdx->m_AudioInfo[dwAudioCh].m_pAudioBufData[i];
+						break;
+					}
+
+				}
+			}
+
+			if((nIndex!= -1)&& bBuf)
+			{
+
+					//pci_dma_sync_single_for_cpu(pdx->pdev,pdx->m_pbyAudio_phys[dwAudioCh],MAX_AUDIO_CAP_SIZE,2);
+					dma_sync_single_for_cpu(&pdx->pdev->dev,pdx->m_pbyAudio_phys[dwAudioCh],MAX_AUDIO_CAP_SIZE,2);
+					memcpy(bBuf, pSrcBuf, pdx->m_dwAudioPTKSize);
+
+					pdx->m_AudioInfo[dwAudioCh].m_nAudioIndex = nIndex+1;
+					if(pdx->m_AudioInfo[dwAudioCh].m_nAudioIndex>= MAX_AUDIO_QUEUE)
+					{
+						pdx->m_AudioInfo[dwAudioCh].m_nAudioIndex =0;
+					}
+					spin_lock_irqsave(&pdx->audiolock[dwAudioCh], flags);
+					pdx->m_AudioInfo[dwAudioCh].pStatusInfo[nIndex].dwLength = pdx->m_dwAudioPTKSize ;
+			 		pdx->m_AudioInfo[dwAudioCh].pStatusInfo[nIndex].byLock = MEM_LOCK;
+					spin_unlock_irqrestore(&pdx->audiolock[dwAudioCh], flags);
+					//KeSetEvent(& pdx->m_AudioInfo[dwAudioCh].m_pAudioEvent[audio_index],IO_NO_INCREMENT,FALSE);
+					//printk("Set Audio Event %d\n",dwAudioCh);
+					//pdx->audio[dwAudioCh].pos = pdx->m_dwAudioPTKSize;
+					 //snd_pcm_period_elapsed(pdx->audio[dwAudioCh].substream);
+					 queue_work(pdx->auwq,&pdx->audio[dwAudioCh].audiowork);
+					//pdx->m_AudioInfo[dwAudioCh].pStatusInfo[nIndex].byLock = MEM_UNLOCK;
+
+			}
+			else
+			{
+				printk("No Audio Buffer Write %d",dwAudioCh);
+
+			}
+	}
+   return 0;
+}
+
+static int SetAudioQuene( struct hws_pcie_dev *pdx,int dwAudioCh)
+{
+	int status =-1;
+	//int i;
+	//BYTE *bBuf = NULL;
+	//BYTE *pSrcBuf= NULL;
+	//int nIndex = -1;
+	//printk("SetAudioQuene =%d",dwAudioCh);
+	if(!pdx->m_bACapStarted[dwAudioCh])
+	{
+		  return -1 ;
+	}
+	if(!pdx->m_bAudioRun[dwAudioCh])
+	{
+				if(pdx->m_bAudioStop[dwAudioCh] == 1)
+				{
+					pdx->m_bAudioStop[dwAudioCh] =0;
+					//DbgPrint("DpcForIsr_Audio0 Exit Event[%d]\n",dwAudioCh);
+				}
+				pdx->m_nAudioBusy[dwAudioCh] =0;
+				return status;
+	}
+
+	pdx->m_nAudioBusy[dwAudioCh]  = 1;
+
+	status = MemCopyAudioToSteam(pdx,dwAudioCh);
+
+
+	pdx->m_nAudioBusy[dwAudioCh] = 0;
+
+
+	return status;
+
+}
+
+static void DpcForIsr_Audio0(unsigned long data)
+{
+
+		int index;
+	 	struct hws_pcie_dev *pdx;
+		//pdx = sys_dvrs_hw_pdx;
+		pdx = (struct hws_pcie_dev *)data;
+		//unsigned long *pdata = (unsigned long *)data;
+		//curr_buf_index = *pdata;
+		index =0;
+		SetAudioQuene(pdx,index);
+
+}
+static void DpcForIsr_Audio1(unsigned long data)
+{
+
+		int index;
+	 	struct hws_pcie_dev *pdx;
+		//pdx = sys_dvrs_hw_pdx;
+		pdx = (struct hws_pcie_dev *)data;
+		//unsigned long *pdata = (unsigned long *)data;
+		//curr_buf_index = *pdata;
+		index =1;
+		SetAudioQuene(pdx,index);
+
+}
+static void DpcForIsr_Audio2(unsigned long data)
+{
+
+		int index;
+	 	struct hws_pcie_dev *pdx;
+		//pdx = sys_dvrs_hw_pdx;
+		pdx = (struct hws_pcie_dev *)data;
+		//unsigned long *pdata = (unsigned long *)data;
+		//curr_buf_index = *pdata;
+		index =2;
+		SetAudioQuene(pdx,index);
+
+}
+static void DpcForIsr_Audio3(unsigned long data)
+{
+
+		int index;
+	 	struct hws_pcie_dev *pdx;
+		//pdx = sys_dvrs_hw_pdx;
+		pdx = (struct hws_pcie_dev *)data;
+		//unsigned long *pdata = (unsigned long *)data;
+		//curr_buf_index = *pdata;
+		index =3;
+		SetAudioQuene(pdx,index);
+}
+static int SetQuene(struct hws_pcie_dev  *pdx,int nDecoder)
+	{
+		int status =-1;
+		//KLOCK_QUEUE_HANDLE  oldirql;
+		//DbgPrint("SetQuene %d",nDecoder);
+		if(!pdx->m_bStartRun)
+		{
+		  return -1 ;
+		}
+		if(!pdx->m_bVCapStarted[nDecoder])
+		{
+		  	if(pdx->m_bVideoStop[nDecoder] == 1)
+		  	{
+				pdx->m_bVideoStop[nDecoder] =0;
+				//DbgPrint("KeSetEvent Exit Event[%d]\n",nDecoder);
+			}
+
+		  return -1 ;
+		}
+		//-------------------
+		if(pdx->m_DeviceHW_Version ==0)
+		{
+			pdx->m_dwSWFrameRate[nDecoder]++;
+		}
+		//-------------------
+		pdx->m_nVideoBusy[nDecoder] = 1;
+		//-------------------------------
+		if(pdx->m_bVCapStarted[nDecoder] == TRUE)
+		{
+			status = MemCopyVideoToSteam(pdx,nDecoder);
+		}
+		pdx->m_nVideoBusy[nDecoder] = 0;
+		return status;
+}
+
+static void DpcForIsr_Video0(unsigned long data)
+	{
+		int i = 0;
+	    int ret;
+		//int curr_buf_index;
+	 	struct hws_pcie_dev *pdx;
+		//pdx = sys_dvrs_hw_pdx;
+		pdx = (struct hws_pcie_dev *)data;
+		//unsigned long *pdata = (unsigned long *)data;
+		//curr_buf_index = *pdata;
+		//printk("DpcForIsr_Video0\n");
+		ret = SetQuene(pdx,i);
+		//printk("[%X] pdx->m_bVCapStarted[i]=%d  ret=%d\n", pdx->pdev->device,pdx->m_bVCapStarted[i],ret);
+		if(ret != 0 )
+		{
+			return;
+
+		}
+
+		if(pdx->m_bVCapStarted[i] == TRUE)
+		{
+			//printk("pdx->m_bVCapIntDone[i] = %d\n", pdx->m_bVCapIntDone[i]);
+			//printk("pdx->m_pVideoEvent[i] = %d\n", pdx->m_pVideoEvent[i]);
+
+			if((pdx->m_bVCapIntDone[i] == TRUE) && pdx->m_pVideoEvent[i])
+			{
+				pdx->m_bVCapIntDone[i] = FALSE;
+				//printk("pdx->m_bChangeVideoSize[i] = %d\n",pdx->m_bChangeVideoSize[i]);
+				if((!pdx->m_bChangeVideoSize[i])&&(pdx->m_pVideoEvent[i]))
+				{
+
+					 //pdx->wq_flag[i] = 1;
+					 //wake_up_interruptible(&pdx->wq_video[i]);
+					 //printk("Set Event\n");
+					 queue_work(pdx->wq,&pdx->video[i].videowork);
+				}
+				else
+				{
+					 pdx->m_bChangeVideoSize[i] = 0;
+				}
+
+			}
+		}
+	}
+
+	static void DpcForIsr_Video1(unsigned long data)
+	{
+
+		int i = 1;
+		int ret;
+	    //int curr_buf_index;
+	   struct hws_pcie_dev *pdx;
+		pdx = (struct hws_pcie_dev *)data;
+		//pdx = sys_dvrs_hw_pdx;
+
+		//unsigned long *pdata = (unsigned long *)data;
+		//curr_buf_index = *pdata;
+
+		ret = SetQuene(pdx,i);
+		if(ret != 0 )
+		{
+
+			return;
+		}
+
+		if(pdx->m_bVCapStarted[i] == TRUE)
+		{
+
+			if(pdx->m_bVCapIntDone[i] == TRUE && pdx->m_pVideoEvent[i])
+			{
+                pdx->m_bVCapIntDone[i] = FALSE;
+				if(!pdx->m_bChangeVideoSize[i])
+				{
+					if((!pdx->m_bChangeVideoSize[i])&&(pdx->m_pVideoEvent[i]))
+					{
+					  //pdx->wq_flag[i] = 1;
+					  //wake_up_interruptible(&pdx->wq_video[i]);
+					   queue_work(pdx->wq,&pdx->video[i].videowork);
+					}
+				}
+				else
+				{
+					pdx->m_bChangeVideoSize[i] = 0;
+				}
+			}
+		}
+	}
+
+	static void DpcForIsr_Video2(unsigned long data)
+	{
+
+		int i = 2;
+		int ret;
+		//int curr_buf_index;
+		struct hws_pcie_dev *pdx;
+		//pdx = sys_dvrs_hw_pdx;
+		pdx = (struct hws_pcie_dev *)data;
+		//unsigned long *pdata = (unsigned long *)data;
+		//curr_buf_index = *pdata;
+		 ret = SetQuene(pdx,i);
+		if(ret != 0 )
+		{
+			return;
+		}
+
+		if(pdx->m_bVCapStarted[i] == TRUE)
+		{
+
+			if(pdx->m_bVCapIntDone[i] == TRUE && pdx->m_pVideoEvent[i])
+			{
+                pdx->m_bVCapIntDone[i] = FALSE;
+				if(!pdx->m_bChangeVideoSize[i])
+				{
+					if((!pdx->m_bChangeVideoSize[i])&&(pdx->m_pVideoEvent[i]))
+					{
+					   //pdx->wq_flag[i] = 1;
+					   //wake_up_interruptible(&pdx->wq_video[i]);
+					    queue_work(pdx->wq,&pdx->video[i].videowork);
+					}
+				}
+				else
+				{
+					pdx->m_bChangeVideoSize[i] = 0;
+				}
+			}
+		}
+
+	}
+
+	static void DpcForIsr_Video3(unsigned long data)
+	{
+
+		int i = 3;
+		int ret;
+		//int curr_buf_index;
+		struct hws_pcie_dev *pdx;
+		//pdx = sys_dvrs_hw_pdx;
+		pdx = (struct hws_pcie_dev *)data;
+		//unsigned long *pdata = (unsigned long *)data;
+		//curr_buf_index = *pdata;
+		//mutex_lock(&pdx->video_mutex[i]);
+		//printk("DpcForIsr_Video3 data = [%d]%d \n",i,curr_buf_index);
+
+		ret = SetQuene(pdx,i);
+		if(ret != 0 )
+		{
+			//spin_unlock(&pdx->video_lock[i]);
+			//mutex_unlock(&pdx->video_mutex[i]);
+			return;
+		}
+
+		if(pdx->m_bVCapStarted[i] == TRUE)
+		{
+
+			if(pdx->m_bVCapIntDone[i] == TRUE && pdx->m_pVideoEvent[i])
+			{
+                pdx->m_bVCapIntDone[i] = FALSE;
+				if(!pdx->m_bChangeVideoSize[i])
+				{
+					if((!pdx->m_bChangeVideoSize[i])&&(pdx->m_pVideoEvent[i]))
+					{
+					//KeSetEvent(pdx->m_pVideoEvent[i], 0, FALSE);
+					 //printk("SetEvenT[%d]\n",i);
+					 //kill_fasync (&hw_async_video3, SIGIO, POLL_IN);
+					 //pdx->wq_flag[i] = 1;
+					 //wake_up_interruptible(&pdx->wq_video[i]);
+					  queue_work(pdx->wq,&pdx->video[i].videowork);
+					}
+				}
+				else
+				{
+					pdx->m_bChangeVideoSize[i] = 0;
+				}
+			}
+		}
+	//spin_unlock(&pdx->video_lock[i]);
+	//mutex_unlock(&pdx->video_mutex[i]);
+
+}
+//-----------------------------
+/* Interrupt handler. Read/modify/write the command register to disable
+ * the interrupt. */
+//static irqreturn_t irqhandler(int irq, struct uio_info *info)
+static irqreturn_t irqhandler(int irq, void  *info)
+{
+	struct hws_pcie_dev *pdx = (struct hws_pcie_dev *)(info);
+	//struct pci_dev *pdev = pdx->pdev;
+
+	u32 dma_status;
+	u32 Int_Value =0;
+	u32 IntState;
+	u32 tmp;
+	u32 cnt;
+
+			dma_status =  READ_REGISTER_ULONG(pdx,(u32)(CVBS_IN_BASE));
+			//printk("dma_status %x\n", dma_status);
+			if(((dma_status&0x04)==0x04)&&(dma_status !=0xffffffff))
+			{
+				IntState= READ_REGISTER_ULONG(pdx,(u32)(CVBS_IN_BASE + 1 * PCIE_BARADDROFSIZE));
+				if(IntState>0)
+				{
+					for(cnt =0; cnt <100; cnt ++)
+					{
+					if(IntState == 0) break;
+					if (pdx->m_nCurreMaxLineInChl)
+						Int_Value = 0;
+					if((IntState&0x01) == 0x01) // CH0  done
+					{
+						pdx->m_bVCapIntDone[0] = 1;
+
+					Int_Value +=  0x01;
+					if(pdx->m_nVideoBusy[0] ==0  )
+					{
+						tmp = (READ_REGISTER_ULONG(pdx,(CVBS_IN_BASE + (32+0) * PCIE_BARADDROFSIZE)))&0x01;
+						if(pdx->video_data[0] != tmp)
+						{
+							pdx->video_data[0]= tmp;
+							pdx->m_nVideoBufferIndex[0]  = tmp;
+							tasklet_schedule(&pdx->dpc_video_tasklet[0]);  // tasklet_hi_schedule
+							//printk("Set OnInterrupt %x %d %d\n", 0,tmp,tmp2);
+						}
+						else
+						{
+							pdx->video_data[0]= tmp;
+							pdx->m_nVideoHalfDone[0] =0;
+
+						}
+					}
+
+			 	 	}
+			 		if((IntState&0x02) == 0x02) // CH1  done
+			 		{
+					//printk("OnInterrupt %x\n", 1);
+					pdx->m_bVCapIntDone[1] = 1;
+
+					Int_Value +=  0x02;
+					if(pdx->m_nVideoBusy[1] ==0  )
+					{
+						 tmp = (READ_REGISTER_ULONG(pdx,(CVBS_IN_BASE + (32+1) * PCIE_BARADDROFSIZE)))&0x01;
+						if(pdx->video_data[1] != tmp)
+						{
+							pdx->m_nVideoBufferIndex[1] =  tmp;
+							pdx->video_data[1]= pdx->m_nVideoBufferIndex[1];
+							tasklet_schedule(&pdx->dpc_video_tasklet[1]);
+						}
+						else
+						{
+							pdx->video_data[1]= tmp;
+							pdx->m_nVideoHalfDone[1] =0;
+
+						}
+					}
+
+					}
+				if((IntState&0x04) == 0x04) // CH2  done
+				{
+				//printk("OnInterrupt %x\n", 2);
+				pdx->m_bVCapIntDone[2] = 1;
+
+				Int_Value +=  0x04;
+				if(pdx->m_nVideoBusy[2] ==0  )
+				{
+					 tmp = (READ_REGISTER_ULONG(pdx,(+ CVBS_IN_BASE + (32+2) * PCIE_BARADDROFSIZE)))&0x01;
+					if(pdx->video_data[2] != tmp)
+					{
+						pdx->m_nVideoBufferIndex[2] = tmp;
+						pdx->video_data[2]= pdx->m_nVideoBufferIndex[2];
+						tasklet_schedule(&pdx->dpc_video_tasklet[2]);
+					}
+					else
+					{
+						pdx->video_data[2]= tmp;
+						pdx->m_nVideoHalfDone[2] =0;
+
+					}
+				}
+				}
+				if((IntState &0x08) == 0x08) // CH1=3  done
+				{
+				//printk("OnInterrupt %x\n", 3);
+				pdx->m_bVCapIntDone[3] = 1;
+
+				Int_Value +=  0x08;
+
+				if(pdx->m_nVideoBusy[3] ==0  )
+				{
+					 tmp = (READ_REGISTER_ULONG(pdx,(CVBS_IN_BASE + (32+3) * PCIE_BARADDROFSIZE)))&0x01;
+					if(pdx->video_data[3] != tmp)
+					{
+						pdx->m_nVideoBufferIndex[3] = tmp;
+						pdx->video_data[3]= pdx->m_nVideoBufferIndex[3];
+						//printk("OnInterrupt-%x [1] %d\n", 3,video_data[3]);
+						tasklet_schedule(&pdx->dpc_video_tasklet[3]);
+					}
+					else
+					{
+							pdx->video_data[3]= tmp;
+							pdx->m_nVideoHalfDone[3] =0;
+
+					}
+				}
+				}
+			//-------
+			//------------------------------
+			if((IntState &0x100) == 0x100) // Audio ch0 done
+			{
+
+				Int_Value +=  0x100;
+				//printk("OnInterrupt Audio  %x\n", 0);
+				if(pdx->m_nAudioBusy[0] ==0 )
+				{
+					tmp = (READ_REGISTER_ULONG(pdx,(CVBS_IN_BASE + (40+0) * PCIE_BARADDROFSIZE)))&0x01;
+					pdx->m_nAudioBufferIndex[0] = tmp;
+					pdx->audio_data[0]= pdx->m_nAudioBufferIndex[0];
+					tasklet_schedule(&pdx->dpc_audio_tasklet[0]);
+				}
+			}
+
+			if((IntState &0x200) == 0x200) // Audio ch1 done
+			{
+
+				Int_Value +=  0x200;
+				if(pdx->m_nAudioBusy[1] ==0 )
+				{
+					tmp = (READ_REGISTER_ULONG(pdx,(CVBS_IN_BASE + (40+1) * PCIE_BARADDROFSIZE)))&0x01;
+					pdx->m_nAudioBufferIndex[1] = tmp;
+					pdx->audio_data[1]= pdx->m_nAudioBufferIndex[1];
+					tasklet_schedule(&pdx->dpc_audio_tasklet[1]);
+				}
+			}
+			if((IntState &0x400) == 0x400) // Audio ch2 done
+			{
+
+				Int_Value +=  0x400;
+
+				if(pdx->m_nAudioBusy[2] ==0 )
+				{
+					//DbgPrint("OnInterrupt Audio ch-%x pdx->m_nAudioBusy[2] =%d\n", 2,pdx->m_nAudioBusy[2]);
+					tmp = (READ_REGISTER_ULONG(pdx,(CVBS_IN_BASE + (40+2) * PCIE_BARADDROFSIZE)))&0x01;
+					pdx->m_nAudioBufferIndex[2] = tmp;
+					pdx->audio_data[2]= pdx->m_nAudioBufferIndex[2];
+					tasklet_schedule(&pdx->dpc_audio_tasklet[2]);
+				}
+			}
+			if((IntState &0x800) == 0x800) // Audio ch3 done
+			{
+
+				Int_Value +=  0x800;
+				//DbgPrint("OnInterrupt Audio ch-%x pdx->m_nAudioBusy[3] =%d\n", 3,pdx->m_nAudioBusy[3]);
+				if(pdx->m_nAudioBusy[3] ==0 )
+				{
+					tmp = (READ_REGISTER_ULONG(pdx,(CVBS_IN_BASE + (40+3) * PCIE_BARADDROFSIZE)))&0x01;
+					pdx->m_nAudioBufferIndex[3] = tmp;
+					pdx->audio_data[3]= pdx->m_nAudioBufferIndex[3];
+					tasklet_schedule(&pdx->dpc_audio_tasklet[3]);
+				}
+			}
+			//--------------
+			if (pdx->m_nCurreMaxLineInChl && (IntState & LINEIN_IRQ)) {
+				Int_Value |= LINEIN_IRQ;
+				linein_irq(pdx);
+			}
+			Int_Value = Int_Value&0x00ffffff;
+			WRITE_REGISTER_ULONG(pdx,(u32)(0x4000 + (PCIE_BARADDROFSIZE * 1)), Int_Value);
+			IntState= READ_REGISTER_ULONG(pdx,(u32)(CVBS_IN_BASE + 1 * PCIE_BARADDROFSIZE));
+			if(IntState == 0) break;
+			}
+					//printk("OnInterrupt IRQ_HANDLED  %X\n", pdev->device);
+					return IRQ_HANDLED;
+			}
+			else
+			{
+					//printk("OnInterrupt[1] IRQ_NONE  %X\n", pdev->device);
+					return IRQ_NONE;
+			}
+		}
+		else
+		{
+				//printk("OnInterrupt[1] IRQ_NONE  %X\n", pdev->device);
+				return IRQ_NONE;
+		}
+
+	//-------------------------------
+
+}
+
+static void SetDMAAddress(struct hws_pcie_dev *pdx)
+{
+	//-------------------------------------
+
+	u32 Addrmsk;
+	u32 AddrLowmsk;
+	//u32 AddrPageSize;
+	//u32 Addr2PageSize;
+	u32 PhyAddr_A_Low;
+	u32 PhyAddr_A_High;
+
+	//u32 PhyAddr_A_Low2;
+	//u32 PhyAddr_A_High2;
+	//u32 PCI_Addr2;
+
+	u32 PCI_Addr;
+	//u32 AVALON_Addr;
+	u32 cnt;
+	//u64 m_tmp64cnt = 0;
+	//u32 RDAvalon = 0;
+	//u32 m_AddreeSpace = 0;
+	int i = 0;
+	u32 m_ReadTmp;
+	u32 m_ReadTmp2;
+	//u32 m_ReadTmp3;
+	//u32 m_ReadTmp4;
+	DWORD halfframeLength=0;
+	//DWORD m_Valude;
+	PhyAddr_A_High = 0;
+	PhyAddr_A_Low=0;
+	PCI_Addr =0;
+
+
+	//------------------------------------------ // re write dma register
+
+	Addrmsk = PCI_E_BAR_ADD_MASK;
+	AddrLowmsk = PCI_E_BAR_ADD_LOWMASK;
+
+	//printk("[MV]1DispatchCreate :Addrmsk = %X  AddrPageSize =%X Addr2PageSize =%X \n", Addrmsk, AddrPageSize, Addr2PageSize);
+
+	cnt = 0x208;  // Table address
+	for (i = 0; i< pdx->m_nMaxChl; i++)
+	{
+		//printk("[MV] pdx->m_pbyVideoBuffer[%d]=%x\n", i, pdx->m_pbyVideoBuffer[i]);
+		if (pdx->m_pbyVideoBuffer[i])
+		{
+				PhyAddr_A_Low = pdx->m_dwVideoBuffer[i];
+				PhyAddr_A_High = pdx->m_dwVideoHighBuffer[i];
+
+				PCI_Addr = (PhyAddr_A_Low&AddrLowmsk);
+				PhyAddr_A_Low = (PhyAddr_A_Low&Addrmsk);
+
+
+				//printk("[MV]1-pdx->m_dwVideoBuffer[%d]-%X\n",i,pdx->m_dwVideoBuffer[i]);
+				//-------------------------------------------------------------------------------
+				WRITE_REGISTER_ULONG(pdx,(PCI_ADDR_TABLE_BASE + cnt),PhyAddr_A_High);
+				WRITE_REGISTER_ULONG(pdx,(PCI_ADDR_TABLE_BASE + cnt+PCIE_BARADDROFSIZE),PhyAddr_A_Low);  //Entry 0
+				//----------------------------------------
+				m_ReadTmp =  READ_REGISTER_ULONG(pdx,(PCI_ADDR_TABLE_BASE + cnt));
+				m_ReadTmp2 = READ_REGISTER_ULONG(pdx,(PCI_ADDR_TABLE_BASE + cnt+PCIE_BARADDROFSIZE));
+				//printk("[MV]1-PCI_Addr[%d] :PhyAddr_A_Low  %X=%X  PhyAddr_A_High %X=%X\n", i, PhyAddr_A_Low, m_ReadTmp2, PhyAddr_A_High, m_ReadTmp);
+
+
+				//--------------------------
+				WRITE_REGISTER_ULONG(pdx,( CBVS_IN_BUF_BASE + (i*PCIE_BARADDROFSIZE)), ((i+1)*PCIEBAR_AXI_BASE)+PCI_Addr); //Buffer 1 address
+				halfframeLength = pdx->m_format[i].HLAF_SIZE/16;
+				WRITE_REGISTER_ULONG(pdx,( CBVS_IN_BUF_BASE2 + (i*PCIE_BARADDROFSIZE)),halfframeLength); //Buffer 1 address
+
+
+				m_ReadTmp =  READ_REGISTER_ULONG(pdx,(  CBVS_IN_BUF_BASE + (i*PCIE_BARADDROFSIZE)));
+				m_ReadTmp2 = READ_REGISTER_ULONG(pdx,(  CBVS_IN_BUF_BASE2 + (i*PCIE_BARADDROFSIZE)));
+				//printk("[MV]1-Avalone [X64]BUF[%d]:BUF1=%X  BUF2=%X\n", i,  m_ReadTmp,  m_ReadTmp2);
+
+				//---------------------------
+
+		}
+		cnt +=8;
+		#if 1
+		if(pdx->m_pbyAudioBuffer[i])
+		{
+				PhyAddr_A_Low = pdx->m_dwAudioBuffer[i];
+				PhyAddr_A_High = pdx->m_dwAudioBufferHigh[i];
+				PCI_Addr = (PhyAddr_A_Low&AddrLowmsk);
+				PhyAddr_A_Low = (PhyAddr_A_Low&Addrmsk);
+				//printk("[X1]Audio:PCI_Addr =%X\n",PCI_Addr);
+				//printk("[X1]Audio:-------- - LOW=%X  HIGH =%X\n",pdx->m_dwAudioBuffer[i],pdx->m_dwAudioBufferHigh[i]);
+				WRITE_REGISTER_ULONG(pdx,(CBVS_IN_BUF_BASE + ((8+i)*PCIE_BARADDROFSIZE)), ((i+1)*PCIEBAR_AXI_BASE+PCI_Addr)); //Buffer 1 address
+				m_ReadTmp = READ_REGISTER_ULONG(pdx,(CBVS_IN_BUF_BASE + ((8+i)*PCIE_BARADDROFSIZE)));
+		    	//printk("[X1]Audio:[%d] :--------BUF1: %X=%X\n",i,(PCIEBAR_AXI_BASE+PCI_Addr),m_ReadTmp);
+		}
+		#endif
+	}
+	if (pdx->m_nCurreMaxLineInChl)
+		linein_program(pdx);
+	WRITE_REGISTER_ULONG(pdx,INT_EN_REG_BASE, 0x3ffff); //enable PCI Interruput
+	//WRITE_REGISTER_ULONG(PCIEBR_EN_REG_BASE, 0xFFFFFFFF);
+
+}
+
+//-----------------------------------
+static void ChangeVideoSize(struct hws_pcie_dev *pdx,int ch,int w,int h,int interlace)
+{
+	int j;
+	int halfframeLength;
+	unsigned long flags;
+	spin_lock_irqsave(&pdx->videoslock[ch], flags);
+	for (j = 0; j<MAX_VIDEO_QUEUE; j++)
+	{
+		pdx->m_pVCAPStatus[ch][j].dwWidth = w ;
+		pdx->m_pVCAPStatus[ch][j].dwHeight = h;
+		pdx->m_pVCAPStatus[ch][j].dwinterlace = interlace;
+
+	}
+	spin_unlock_irqrestore(&pdx->videoslock[ch], flags);
+	SetVideoFormteSize(pdx,ch,w,h);
+	halfframeLength = pdx->m_format[ch].HLAF_SIZE/16;
+	WRITE_REGISTER_ULONG(pdx,(DWORD)(CBVS_IN_BUF_BASE2 + (ch*PCIE_BARADDROFSIZE)), halfframeLength); //Buffer 1 address
+    pr_info_ratelimited("HwsClassic ch%d: input %dx%d interlace=%d\n",
+                        ch, w, h, interlace);
+}
+
+static int Get_Video_Status(struct hws_pcie_dev *pdx,unsigned int  ch)
+{
+	int value;
+	int out_value=0;
+	int res_w=0;
+	int res_h=0;
+	int frame_rate=0;
+	int active_video=1;
+	int interlace=0;
+	int offset;
+	int no_video;
+	//int check_res=0;
+	int video_hdcp;
+	unsigned char br;
+	unsigned char co;
+	unsigned char hu;
+	unsigned char sa;
+	int out_res_w=0;
+	int out_res_h=0;
+	int out_frame_rate=0;
+
+	value =  READ_REGISTER_ULONG(pdx,(DWORD)(CVBS_IN_BASE + (5*PCIE_BARADDROFSIZE)));
+	//printk("[MV]check NoVideo End: [%d] %X\n",ch,value);
+	active_video = ((value&0xFF)>>ch)&0x01;
+	interlace = value>>8;
+	interlace = ((interlace&0xFF)>>ch)&0x01;
+	//printk("[MV][%d] active_video %d\n",ch,active_video);
+	if(active_video >0)
+	{
+			if(pdx->m_DeviceHW_Version>0)
+			{
+				offset = 110 + ch;
+				frame_rate = READ_REGISTER_ULONG(pdx,(DWORD)(CVBS_IN_BASE + (offset*PCIE_BARADDROFSIZE)));
+				//DbgPrint("[MV][%d] Frame= %d\n",ch,frame_rate);
+				if(frame_rate !=pdx->m_pVCAPStatus[ch][0].dwFrameRate )
+				{
+					pdx->m_pVCAPStatus[ch][0].dwFrameRate = frame_rate;
+				}
+				//-------------------
+				offset = 120 + ch;
+				//DbgPrint("[MV][%d] active_video %d\n",ch,interlace);
+				value =  READ_REGISTER_ULONG(pdx,(DWORD)(CVBS_IN_BASE + (offset*PCIE_BARADDROFSIZE)));
+				out_res_w = value&0xFFFF;
+				out_res_h = (value>>16)&0xFFFF;
+				if((out_res_w!=pdx->m_pVCAPStatus[ch][0].dwOutWidth)||(out_res_h!= pdx->m_pVCAPStatus[ch][0].dwOutHeight))
+				{
+				out_value = pdx->m_pVCAPStatus[ch][0].dwOutHeight;
+				out_value =(out_value<<16)|pdx->m_pVCAPStatus[ch][0].dwOutWidth;
+				WRITE_REGISTER_ULONG(pdx,(DWORD)(CVBS_IN_BASE + (offset*PCIE_BARADDROFSIZE)), out_value);
+				//DbgPrint("[MV][%d] out_res_w=%d out_res_h=%d\n",ch,out_res_w,out_res_h);
+				//DbgPrint("[MV][%d] out_w=%d out_h=%d \n",ch,m_pVCAPStatus[ch][0].dwOutWidth,m_pVCAPStatus[ch][0].dwOutHeight );
+				}
+				offset = 130 + ch;
+				out_frame_rate = READ_REGISTER_ULONG(pdx,(DWORD)(CVBS_IN_BASE + (offset*PCIE_BARADDROFSIZE)));
+				if(out_frame_rate !=pdx->m_pVCAPStatus[ch][0].dwOutFrameRate )
+				{
+					WRITE_REGISTER_ULONG(pdx,(DWORD)(CVBS_IN_BASE + (offset*PCIE_BARADDROFSIZE)), pdx->m_pVCAPStatus[ch][0].dwOutFrameRate);
+					//DbgPrint("[MV][%d]  out_rate=%d ?=%d \n",ch,out_frame_rate,m_pVCAPStatus[ch][0].dwOutFrameRate );
+
+				}
+				//---------------------------------
+				//-----------------------------------------
+				offset = 91 + ch*2;
+				//DbgPrint("[MV][%d] active_video %d\n",ch,interlace);
+				value =  READ_REGISTER_ULONG(pdx,(DWORD)(CVBS_IN_BASE + (offset*PCIE_BARADDROFSIZE)));
+				br = value&0xFF;
+				co= (value>>8)&0xFF;
+				hu= (value>>16)&0xFF;
+				sa= (value>>24)&0xFF;
+
+				if((co != pdx->m_contrast[ch])||(br != pdx->m_brightness[ch])||(sa != pdx->m_saturation[ch])||(hu != pdx->m_hue[ch]))
+				{
+					out_value  =  pdx->m_saturation[ch];
+					out_value  = (out_value<<8)|pdx->m_hue[ch];
+					out_value  = (out_value<<8)|pdx->m_contrast[ch];
+					out_value  = (out_value<<8)|pdx->m_brightness[ch];
+					WRITE_REGISTER_ULONG(pdx,(DWORD)(CVBS_IN_BASE + (offset*PCIE_BARADDROFSIZE)), out_value);
+					//DbgPrint("[MV][%d] value=%X ?=%X\n",ch,value,out_value);
+				}
+				value =  READ_REGISTER_ULONG(pdx,(DWORD)(CVBS_IN_BASE + (8*PCIE_BARADDROFSIZE)));
+				video_hdcp = ((value&0xFF)>>ch)&0x01;
+				pdx->m_pVCAPStatus[ch][0].dwhdcp = video_hdcp;
+				//DbgPrint("[MV][%d]support hdcp %d\n",ch,video_hdcp);
+			}
+			else  //---------------
+			{
+				if(pdx->m_dwSWFrameRate[ch]>10)
+				{
+					if(pdx->m_dwSWFrameRate[ch]>(55*2))
+					{
+						pdx->m_pVCAPStatus[ch][0].dwFrameRate =60;
+
+					}
+					else if(pdx->m_dwSWFrameRate[ch]>(45*2))
+					{
+						pdx->m_pVCAPStatus[ch][0].dwFrameRate =50;
+
+					}
+					else if(pdx->m_dwSWFrameRate[ch]>(25*2))
+					{
+						pdx->m_pVCAPStatus[ch][0].dwFrameRate =30;
+
+					}
+					else if(pdx->m_dwSWFrameRate[ch]>(20*2))
+					{
+						pdx->m_pVCAPStatus[ch][0].dwFrameRate =25;
+
+					}
+					else
+					{
+						pdx->m_pVCAPStatus[ch][0].dwFrameRate =60;
+					}
+				}
+				//DbgPrint("[MV]m_dwSWFrameRate=[%d]=%d ?%d \n",ch,m_pVCAPStatus[ch][0].dwFrameRate,m_dwSWFrameRate[ch]);
+				pdx->m_dwSWFrameRate[ch] =0;
+			}
+			//------------------------------------------------
+			offset = 90 + ch*2;
+			//DbgPrint("[MV][%d] active_video %d\n",ch,interlace);
+			value =  READ_REGISTER_ULONG(pdx,(DWORD)(CVBS_IN_BASE + (offset*PCIE_BARADDROFSIZE)));
+			res_w = value&0xFFFF;
+			res_h = (value>>16)&0xFFFF;
+			if (res_w > 0 && res_h > 0 && !(res_w & 1) && res_w <= MAX_VIDEO_HW_W &&
+                res_h <= MAX_VIDEO_HW_H / (interlace ? 2 : 1))
+			{
+				if((res_w !=pdx->m_pVCAPStatus[ch][0].dwWidth )||(res_h!= pdx->m_pVCAPStatus[ch][0].dwHeight)||(pdx->m_pVCAPStatus[ch][0].dwinterlace!=interlace))
+				{
+					ChangeVideoSize(pdx,ch,res_w,res_h,interlace);
+
+				}
+			}
+
+		no_video = 0;
+		//printk("[MV-X1]-[ch-%d]W=%d H=%d interlace =%d %dx%d \n",ch,res_w,res_h,interlace,pdx->m_pVCAPStatus[ch][0].dwWidth, pdx->m_pVCAPStatus[ch][0].dwHeight);
+	}
+	else
+	{
+		no_video = 1;
+	}
+
+	return no_video;
+
+}
+
+static void CheckVideFmt (struct hws_pcie_dev *pdx)
+{
+	//PAGED_CODE();
+	int i;
+    int no_video, old_no_video;
+    unsigned long flags;
+	//DWORD value;
+	//DWORD SetData;
+//	int ret=0;
+	//int nNeed_ReInit =0;
+//	unsigned char mark=1;
+		for(i =0; i<pdx->m_nCurreMaxVideoChl;i++)
+		{
+			#if 0
+			value =  ReadDevReg((DWORD)(CVBS_IN_BASE + ((91+i*2)*PCIE_BARADDROFSIZE)));
+			m_brightness[i] = value&0xFF;
+			m_contrast[i] =  (value>>8)&0xFF;
+			m_hue[i] = (value>>16)&0xFF;
+			m_saturation[i] = (value>>24)&0xFF;
+			//DbgPrint("[MV]value[%d]= %X\n",i,value);
+			if((g_contrast[i] != m_contrast[i])||(g_brightness[i] != m_brightness[i])||(g_saturation[i] != m_saturation[i])||(g_hue[i] != m_hue[i]))
+			{
+
+				//DbgPrint("[MV]m_brightness[%d]= %d %d \n",i,m_brightness[i],g_brightness[i]);
+				//DbgPrint("[MV]m_contrast[%d]= %d %d\n",i,m_contrast[i],g_contrast[i]);
+				//DbgPrint("[MV]m_hue[%d]= %d %d \n",i,m_hue[i],g_hue[i]);
+				//DbgPrint("[MV]m_saturation[%d]= %d %d \n",i,m_saturation[i],g_saturation[i] );
+				SetData = g_saturation[i]<<24;
+				SetData  |=g_hue[i]<<16;
+				SetData  |=g_contrast[i]<<8;
+				SetData  |=g_brightness[i];
+				//DbgPrint("[MV]value[%d]= %X %X\n",i,value,SetData);
+				WriteDevReg((DWORD)(CVBS_IN_BASE + ((91+i*2)*PCIE_BARADDROFSIZE)), SetData);
+
+			}
+			#endif
+            no_video = Get_Video_Status(pdx, i);
+            spin_lock_irqsave(&pdx->videoslock[i], flags);
+            old_no_video = pdx->m_curr_No_Video[i];
+            pdx->m_curr_No_Video[i] = no_video;
+            spin_unlock_irqrestore(&pdx->videoslock[i], flags);
+            if (old_no_video != no_video)
+                pr_info_ratelimited("HwsClassic ch%d: signal %s\n", i,
+                                    no_video ? "lost" : "present");
+			//---------------
+			if ((no_video == 1) && (pdx->m_bVCapStarted[i] == TRUE))
+			{
+				 //printk("[MV]check NoVideo End: [%d]\n",i);
+				 queue_work(pdx->wq,&pdx->video[i].videowork);
+			}
+			//-----------------
+
+		}
+
+}
+
+static int MainKsThreadHandle(void *arg)
+{
+        int need_check=0;
+		int i=0;
+		struct hws_pcie_dev *pdx = (struct hws_pcie_dev *)(arg);
+        while(1)
+        {
+
+			need_check=0;
+			for(i=0; i<pdx->m_nMaxChl; i++)
+			{
+					if(pdx->m_bVCapStarted[i] ==1)
+					{
+						need_check = 1;
+						break;
+					}
+			}
+			if(need_check==1)
+			{
+				CheckVideFmt(pdx);
+			}
+            ssleep(1);
+       		if(kthread_should_stop())
+            {
+                        break;
+             }
+
+        }
+		//printk("MainKsThreadHandle Exit");
+        return 0;
+}
+static void InitVideoSys(struct hws_pcie_dev *pdx,int set)
+{
+	// init decoder
+	int i,j;
+//	DWORD dwRest=0;
+	DWORD m_Valude;
+	if(pdx->m_bStartRun&&(set==0)) return;
+	WRITE_REGISTER_ULONG(pdx,( CVBS_IN_BASE + (0 * PCIE_BARADDROFSIZE)), 0X00);
+	SetDMAAddress(pdx);
+	if(set ==0)
+	{
+		for(i=0; i<pdx->m_nMaxChl;i++)
+		{
+			for (j = 0; j<MAX_VIDEO_QUEUE; j++)
+			{
+				pdx->m_pVCAPStatus[i][j].byLock = MEM_UNLOCK;
+				pdx->m_pVCAPStatus[i][j].byPath = 2;
+				pdx->m_pVCAPStatus[i][j].byField = 0;
+				pdx->m_pVCAPStatus[i][j].dwinterlace =0;
+			}
+			//pdx->m_nVideoIndex[i] =0;
+			pdx->m_nAudioBufferIndex[i] =0;
+			EnableVideoCapture(pdx,i,0);
+			EnableAudioCapture(pdx,i,0);
+
+		}
+		if (pdx->m_nCurreMaxLineInChl)
+			EnableAudioCapture(pdx, 4, 0);
+	}
+
+	WRITE_REGISTER_ULONG(pdx,INT_EN_REG_BASE, 0x3ffff);
+	//start Run
+	//---------------------------------------------
+	WRITE_REGISTER_ULONG(pdx,CVBS_IN_BASE, 0x80000000);
+	//DelayUs(500);
+    m_Valude= 0x00FFFFFF;
+	m_Valude |= 0x80000000;
+	WRITE_REGISTER_ULONG(pdx,CVBS_IN_BASE, m_Valude);
+	WRITE_REGISTER_ULONG(pdx,(CVBS_IN_BASE + (0 * PCIE_BARADDROFSIZE)), 0X13);
+	pdx->m_bStartRun = 1;
+	//--------------------------------------------------
+
+}
+
+//-------------------------------------
+static void SetHardWareInfo(struct hws_pcie_dev *pdx)
+{
+switch (pdx->dwDeviceID)
+  {
+	  case 0x9534:
+	  case 0x6524:
+	  case 0x8524:
+	  {
+	  		pdx->m_nCurreMaxVideoChl = 4;
+			pdx->m_nCurreMaxLineInChl =1;
+			pdx->m_MaxHWVideoBufferSize = MAX_MM_VIDEO_SIZE;
+			break;
+	  }
+	  case 0x8532:
+	  {
+	  		pdx->m_nCurreMaxVideoChl = 2;
+			pdx->m_nCurreMaxLineInChl =1;
+			pdx->m_MaxHWVideoBufferSize = MAX_MM_VIDEO_SIZE;
+			break;
+	  }
+	  case 0x8512:
+	  case 0x6502:
+	  {
+	  		pdx->m_nCurreMaxVideoChl = 2;
+			pdx->m_nCurreMaxLineInChl =0;
+			pdx->m_MaxHWVideoBufferSize = MAX_MM_VIDEO_SIZE;
+			break;
+	  }
+	  case 0x8501:
+	  case 0x8521:
+	  {
+	  		pdx->m_nCurreMaxVideoChl = 1;
+			pdx->m_nCurreMaxLineInChl = (pdx->dwDeviceID == 0x8521);
+			pdx->m_MaxHWVideoBufferSize = MAX_MM_VIDEO_SIZE;
+			break;
+	  }
+	  default:
+	  {
+	  		pdx->m_nCurreMaxVideoChl = 4;
+			pdx->m_nCurreMaxLineInChl =0;
+			pdx->m_MaxHWVideoBufferSize = MAX_MM_VIDEO_SIZE;
+		break;
+	  }
+	}
+  //-----------------------
+	 if(pdx->m_Device_Version>121)
+  	{
+  		if((pdx->dwDeviceID==0x8501)&&(pdx->m_Device_Version==122))
+  		{
+  			pdx->m_DeviceHW_Version =0;
+  		}
+		else
+		{
+			//DWORD m_ReadTmp;
+	  		pdx->m_DeviceHW_Version =1;
+			//--- set DMA_MAX_SIZE
+			WRITE_REGISTER_ULONG(pdx,(CVBS_IN_BASE + (9 * PCIE_BARADDROFSIZE)), (MAX_VIDEO_SCLAER_SIZE/16));
+			//m_ReadTmp = ReadDevReg((DWORD)(CVBS_IN_BASE + (9 * PCIE_BARADDROFSIZE)));
+			//DbgPrint("[MV]DMA_MAX_SIZE =%d\n",m_ReadTmp);
+		}
+  	}
+  	else
+  	{
+	 	pdx->m_DeviceHW_Version =0;
+  	}
+//------------------
+
+
+}
+static int ReadChipId(struct hws_pcie_dev *pdx)
+{
+	//  CCIR_PACKET      reg;
+	//int Chip_id1 = 0;
+	int ret=0;
+	//int reg_vaule = 0;
+	//int nResult;
+	int i;
+	//------read Dvice Version
+	ULONG m_dev_ver;
+	ULONG m_tmpVersion;
+	ULONG m_tmpHWKey;
+	//ULONG m_OEM_code_data;
+	m_dev_ver= READ_REGISTER_ULONG(pdx,CVBS_IN_BASE+(88*PCIE_BARADDROFSIZE));
+	if (m_dev_ver == 0xffffffffU)
+		return -ENODEV;
+
+		m_tmpVersion = m_dev_ver>>8;
+		pdx->m_Device_Version =  (m_tmpVersion&0xFF);
+		m_tmpVersion = m_dev_ver>>16;
+		pdx->m_Device_SubVersion = (m_tmpVersion&0xFF);
+		pdx->m_Device_SupportYV12 = ((m_dev_ver>>28)&0x0F);
+		m_tmpHWKey =  m_dev_ver>>24;
+		m_tmpHWKey = m_tmpHWKey&0x0F;
+		pdx->m_Device_PortID = m_tmpHWKey&0x03;
+		//n_VideoModle =	READ_REGISTER_ULONG(pdx,0x4000+(4*PCIE_BARADDROFSIZE));
+		//n_VideoModle = (n_VideoModle>>8)&0xFF;
+		//pdx->m_IsHDModel = 1;
+	 	pdx->m_MaxHWVideoBufferSize = MAX_MM_VIDEO_SIZE;
+	 	pdx->m_nMaxChl  = 4;
+	 	pdx->m_bBufferAllocate = FALSE;
+		pdx->mMain_tsk = NULL;
+		pdx->m_dwAudioPTKSize = MAX_DMA_AUDIO_PK_SIZE; //128*16*4;
+		pdx->m_bStartRun = 0;
+		pdx->m_PciDeviceLost =0;
+
+		//--------
+		for( i=0; i<MAX_VID_CHANNELS; i++)
+		{
+			SetVideoFormteSize(pdx,i,1920,1080);
+		}
+	//-------
+		WRITE_REGISTER_ULONG(pdx,CVBS_IN_BASE,0x0);
+		//ssleep(100);
+		WRITE_REGISTER_ULONG(pdx,CVBS_IN_BASE,0x10);
+   		//ssleep(500);
+		//-------
+		SetHardWareInfo(pdx);
+		printk("************[HW]-[VIDV]=[%d]-[%d]-[%d] ************\n",  pdx->m_Device_Version, pdx->m_Device_SubVersion,pdx->m_Device_PortID );
+	return ret;
+
+}
+
+static void classic_init_channels(struct hws_pcie_dev *gdev)
+{
+	int i, j;
+
+	for (i = 0; i<MAX_VID_CHANNELS; i++)
+	{
+		gdev->m_nRDVideoIndex[i] =0;
+		gdev->m_bVCapIntDone[i] =0;
+		gdev->m_nVideoBusy[i] = 0;
+		gdev->m_bChangeVideoSize[i] =0;
+		gdev->m_nVideoBufferIndex[i] = 0;
+		gdev->m_nVideoHalfDone[i] =0;
+		gdev->m_pVideoEvent[i] = 0;
+		SetVideoFormteSize(gdev,i,1920,1080);
+		gdev->m_bVCapStarted[i] = 0;
+		gdev->m_bVideoStop[i]=0;
+		gdev->video_data[i] =0;
+		gdev->m_contrast[i] =0x80 ;
+		gdev->m_brightness[i] = 0x80;
+		gdev->m_saturation[i] = 0x80;
+		gdev->m_hue[i] = 0x80;
+		gdev->m_dwSWFrameRate[i] =0;
+		gdev->m_pbyVideoBuffer[i] = NULL;
+		gdev->m_VideoInfo[i].dwisRuning= 0;
+		gdev->m_VideoInfo[i].m_nVideoIndex= 0;
+		gdev->m_VideoInfo[i].m_pVideoScalerBuf = NULL;
+		gdev->m_VideoInfo[i].m_pVideoYUV2Buf = NULL;
+		gdev->m_VideoInfo[i].m_pRotateVideoBuf = NULL;
+		for (j = 0; j<MAX_VIDEO_QUEUE; j++)
+		{
+			gdev->m_pVCAPStatus[i][j].byLock = MEM_UNLOCK;
+			gdev->m_pVCAPStatus[i][j].byField = 0;
+			gdev->m_pVCAPStatus[i][j].byPath = 2;
+			gdev->m_pVCAPStatus[i][j].dwWidth = 1920 ;
+			gdev->m_pVCAPStatus[i][j].dwHeight = 1080;
+			gdev->m_pVCAPStatus[i][j].dwinterlace =0;
+			gdev->m_pVCAPStatus[i][j].dwFrameRate = 60;
+			gdev->m_pVCAPStatus[i][j].dwOutWidth = 1920 ;
+			gdev->m_pVCAPStatus[i][j].dwOutHeight = 1080;
+			gdev->m_VideoInfo[i].m_pVideoBufData[j] = NULL;
+			gdev->m_VideoInfo[i].m_pVideoBufData1[j] = NULL;
+			gdev->m_VideoInfo[i].m_pVideoBufData2[j] = NULL;
+			gdev->m_VideoInfo[i].m_pVideoBufData3[j] = NULL;
+			gdev->m_VideoInfo[i].pStatusInfo[j].byLock= MEM_UNLOCK;
+		}
+		gdev->m_pAudioEvent[i] = 0;
+		gdev->m_bACapStarted[i]=0;
+		gdev->m_bAudioRun[i] = 0;
+		gdev->m_bAudioStop[i] = 0;
+		gdev->m_nAudioBusy[i] = 0;
+		gdev->m_nRDAudioIndex[i] =0;
+		spin_lock_init(&gdev->videoslock[i]);
+		spin_lock_init(&gdev->audiolock[i]);
+		gdev->m_AudioInfo[i].dwisRuning =0;
+		gdev->m_AudioInfo[i].m_nAudioIndex =0;
+		gdev->audio[i].resampled_buf =NULL;
+		for(j=0; j<MAX_AUDIO_QUEUE;j++)
+		{
+			gdev->m_AudioInfo[i].m_pAudioBufData[j] =NULL;
+			gdev->m_AudioInfo[i].pStatusInfo[j].byLock = MEM_UNLOCK;
+			gdev->m_AudioInfo[i].m_pAudioBufData[j] = NULL;
+		}
+	}
+	tasklet_init(&gdev->dpc_video_tasklet[0], DpcForIsr_Video0, (unsigned long)gdev);
+	tasklet_init(&gdev->dpc_video_tasklet[1], DpcForIsr_Video1, (unsigned long)gdev);
+	tasklet_init(&gdev->dpc_video_tasklet[2], DpcForIsr_Video2, (unsigned long)gdev);
+	tasklet_init(&gdev->dpc_video_tasklet[3], DpcForIsr_Video3, (unsigned long)gdev);
+	tasklet_init(&gdev->dpc_audio_tasklet[0], DpcForIsr_Audio0, (unsigned long)gdev);
+	tasklet_init(&gdev->dpc_audio_tasklet[1], DpcForIsr_Audio1, (unsigned long)gdev);
+	tasklet_init(&gdev->dpc_audio_tasklet[2], DpcForIsr_Audio2, (unsigned long)gdev);
+	tasklet_init(&gdev->dpc_audio_tasklet[3], DpcForIsr_Audio3, (unsigned long)gdev);
+}
+
+#define CLASSIC_VIDEO_TASKLETS 4
+#define CLASSIC_AUDIO_TASKLETS 4
+#include "../../classic_lifecycle.h"
+
+const struct classic_backend classic_video = {
+	.name = "HwsVideoPro",
+	.start = classic_start,
+	.stop = classic_stop,
+};
